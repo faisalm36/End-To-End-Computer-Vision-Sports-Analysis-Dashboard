@@ -172,7 +172,8 @@ class ScorebugRenderer:
         video_width: int,
         video_height: int,
         position: str = "bottom-left",
-        scale_factor: float = 1.0
+        scale_factor: float = 1.0,
+        estimated: bool = False
     ):
         """Initialize scorebug renderer.
         
@@ -181,11 +182,13 @@ class ScorebugRenderer:
             video_height: Video height in pixels
             position: Position of scorebug ("bottom-left", "bottom-right", "top-left", "top-right")
             scale_factor: Scale factor for scorebug size (1.0 = default, 2.0 = 2x larger for 4K)
+            estimated: Whether distances are estimated (no calibration)
         """
         self.video_width = video_width
         self.video_height = video_height
         self.position = position
         self.scale_factor = scale_factor
+        self.estimated = estimated
         
         # Base sizes (scaled by video resolution)
         self.base_font_scale = 0.6 * scale_factor
@@ -212,9 +215,19 @@ class ScorebugRenderer:
             Frame with scorebug rendered
         """
         # Build text lines
+        # Show metres below 1000m (1 decimal), km above (2 decimals)
+        if distance_m < 1000.0:
+            distance_text = f"Distance {distance_m:.1f} m"
+        else:
+            distance_text = f"Distance {distance_m / 1000.0:.2f} km"
+        
+        # Mark as estimated if no calibration
+        if self.estimated:
+            distance_text += " (est.)"
+        
         lines = [
             player_label,
-            f"{distance_m / 1000.0:.1f} km"
+            distance_text
         ]
         if speed_ms is not None:
             speed_kmh = speed_ms * 3.6

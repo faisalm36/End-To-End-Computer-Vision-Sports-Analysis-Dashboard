@@ -162,11 +162,18 @@ function ScorebugSection({ videoId, stats }) {
   }
 
   if (scorebugUrl && scorebugMeta) {
+    // Format distance with appropriate units
+    const distanceM = scorebugMeta.final_distance_m || 0;
+    const distanceText = distanceM < 1000 
+      ? `${distanceM.toFixed(1)} m`
+      : `${(distanceM / 1000).toFixed(2)} km`;
+    const estimatedNote = scorebugMeta.estimated ? ' (estimated - no calibration)' : '';
+    
     return (
       <div className={`${card} p-5 sm:p-6 mt-6`}>
         <h2 className="text-title text-fg">Distance Scorebug</h2>
         <p className="mt-2 text-body text-fg-secondary">
-          Player {scorebugMeta.target_player} - Final distance: {scorebugMeta.final_distance_km} km
+          Player {scorebugMeta.target_player} - Final distance: {distanceText}{estimatedNote}
         </p>
         <div className="mt-4">
           <video

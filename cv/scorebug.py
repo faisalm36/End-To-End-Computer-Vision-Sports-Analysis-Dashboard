@@ -96,21 +96,29 @@ def main():
     
     # Load config
     print("Initializing pipeline...")
-    config = Config(calibration_path=args.calibration, use_default_if_missing=False)
+    config = Config(calibration_path=args.calibration, use_default_if_missing=True)
     
-    # Check calibration
-    if not config.image_points or not config.pitch_points:
-        print("Error: No calibration available. Distance tracking requires pitch mapping.", file=sys.stderr)
-        print("Provide --calibration with a valid calibration file.", file=sys.stderr)
-        sys.exit(1)
+    # Initialize homography (optional)
+    homography = None
+    calibration_source = "none"
+    has_calibration = False
     
-    # Initialize homography
-    homography = HomographyTransformEnhanced(
-        image_points=config.image_points,
-        pitch_points=config.pitch_points,
-        pitch_width_m=config.PITCH_WIDTH_M,
-        pitch_length_m=config.PITCH_LENGTH_M
-    )
+    if config.image_points and config.pitch_points:
+        try:
+            homography = HomographyTransformEnhanced(
+                image_points=config.image_points,
+                pitch_points=config.pitch_points,
+                pitch_width_m=config.PITCH_WIDTH_M,
+                pitch_length_m=config.PITCH_LENGTH_M
+            )
+            calibration_source = config.calibration_source or "default"
+            has_calibration = True
+            print(f"Using calibration: {calibration_source}")
+        except Exception as e:
+            print(f"Warning: Failed to initialize calibration: {e}", file=sys.stderr)
+            print("Continuing without calibration - distances will be estimated from image space", file=sys.stderr)
+    else:
+        print("Warning: No calibration available - distances will be estimated from image space", file=sys.stderr)
     
     # Initialize tracker (for detection only, no ball tracking needed)
     print("Initializing tracker...")
@@ -137,12 +145,21 @@ def main():
     print(f"Video: {total_frames} frames @ {fps} FPS, {width}x{height}")
     
     # Initialize distance accumulator
+    # If no calibration, use normalized image dimensions as pseudo-pitch
+    if has_calibration:
+        pitch_length = config.PITCH_LENGTH_M
+        pitch_width = config.PITCH_WIDTH_M
+    else:
+        # Use image dimensions normalized to ~100m equivalent for estimation
+        pitch_length = 100.0
+        pitch_width = 100.0 * (height / width) if width > 0 else 68.0
+    
     accumulator = DistanceAccumulator(
         fps=fps,
         max_speed_ms=11.0,
         smoothing_window=3,
-        pitch_length_m=config.PITCH_LENGTH_M,
-        pitch_width_m=config.PITCH_WIDTH_M
+        pitch_length_m=pitch_length,
+        pitch_width_m=pitch_width
     )
     
     # Initialize scorebug renderer
@@ -151,7 +168,8 @@ def main():
         video_width=width,
         video_height=height,
         position=args.position,
-        scale_factor=scale_factor
+        scale_factor=scale_factor,
+        estimated=not has_calibration
     )
     
     # Try H.264 encoding (browser-compatible), fall back to mp4v
@@ -190,8 +208,15 @@ def main():
             track_id = person['track_id']
             bbox = person['bbox']
             
-            # Transform to pitch coordinates (foot position)
-            pitch_coords = homography.transform_foot_position(bbox)
+            # Transform to pitch coordinates (foot position) or use normalized image space
+            if homography:
+                pitch_coords = homography.transform_foot_position(bbox)
+            else:
+                # Fallback: use normalized image coordinates
+                foot_x = (bbox[0] + bbox[2]) / 2.0 / width
+                foot_y = bbox[3] / height
+                pitch_coords = (foot_x * pitch_length, foot_y * pitch_width)
+            
             if pitch_coords:
                 detection = {
                     'frame': frame_idx,
@@ -310,7 +335,9 @@ def main():
         'final_distance_km': round(final_distance / 1000.0, 2),
         'fps': fps,
         'total_frames': total_frames,
-        'calibration': args.calibration
+        'calibration': calibration_source,
+        'has_calibration': has_calibration,
+        'estimated': not has_calibration
     }
     with open(meta_path, 'w') as f:
         json.dump(metadata, f, indent=2)
