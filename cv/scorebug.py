@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""CLI for rendering distance scorebug on videos."""
+
+import argparse
+import sys
+import json
+from pathlib import Path
+import cv2
+from tqdm import tqdm
+
+from .config import Config
+from .distance_scorebug import DistanceAccumulator, ScorebugRenderer, select_target_player, get_player_label
+from .calibration import HomographyTransformEnhanced
+from .tracking import EnhancedTracker
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Render live distance scorebug on soccer video"
+    )
+    
+    parser.add_argument(
+        '--video',
+        type=str,
+        required=True,
+        help='Path to input video file'
+    )
+    
+    parser.add_argument(
+        '--out',
+        type=str,
+        required=True,
+        help='Path to output video file'
+    )
+    
+    parser.add_argument(
+        '--calibration',
+        type=str,
+        default=None,
+        help='Path to calibration file (JSON with pitch-to-image correspondences)'
+    )
+    
+    parser.add_argument(
+        '--player',
+        type=int,
+        default=None,
+        help='Target player jersey number (default: longest-tracked player)'
+    )
+    
+    parser.add_argument(
+        '--track-id',
+        type=int,
+        default=None,
+        help='Target player by track ID (alternative to --player)'
+    )
+    
+    parser.add_argument(
+        '--model',
+        type=str,
+        default='yolov8x.pt',
+        help='Path to YOLO model weights'
+    )
+    
+    parser.add_argument(
+        '--device',
+        type=str,
+        default='auto',
+        choices=['auto', 'cuda', 'mps', 'cpu'],
+        help='Device for inference'
+    )
+    
+    parser.add_argument(
+        '--show-speed',
+        action='store_true',
+        help='Show current speed in scorebug'
+    )
+    
+    parser.add_argument(
+        '--position',
+        type=str,
+        default='bottom-left',
+        choices=['bottom-left', 'bottom-right', 'top-left', 'top-right'],
+        help='Scorebug position'
+    )
+    
+    args = parser.parse_args()
+    
+    # Validate inputs
+    video_path = Path(args.video)
+    if not video_path.exists():
+        print(f"Error: Video file not found: {video_path}", file=sys.stderr)
+        sys.exit(1)
+    
+    output_path = Path(args.out)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    
+    # Load config
+    print("Initializing pipeline...")
+    config = Config(calibration_path=args.calibration, use_default_if_missing=False)
+    
+    # Check calibration
+    if not config.image_points or not config.pitch_points:
+        print("Error: No calibration available. Distance tracking requires pitch mapping.", file=sys.stderr)
+        print("Provide --calibration with a valid calibration file.", file=sys.stderr)
+        sys.exit(1)
+    
+    # Initialize homography
+    homography = HomographyTransformEnhanced(
+        image_points=config.image_points,
+        pitch_points=config.pitch_points,
+        pitch_width_m=config.PITCH_WIDTH_M,
+        pitch_length_m=config.PITCH_LENGTH_M
+    )
+    
+    # Initialize tracker (for detection only, no ball tracking needed)
+    print("Initializing tracker...")
+    tracker = EnhancedTracker(
+        model_path=args.model,
+        person_conf=config.PERSON_CONF_THRESHOLD,
+        ball_conf=config.BALL_CONF_THRESHOLD,
+        iou_threshold=config.IOU_THRESHOLD,
+        device=args.device,
+        tracker='botsort'
+    )
+    
+    # Open video
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        print(f"Error: Cannot open video: {video_path}", file=sys.stderr)
+        sys.exit(1)
+    
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    
+    print(f"Video: {total_frames} frames @ {fps} FPS, {width}x{height}")
+    
+    # Initialize distance accumulator
+    accumulator = DistanceAccumulator(
+        fps=fps,
+        max_speed_ms=11.0,
+        smoothing_window=3,
+        pitch_length_m=config.PITCH_LENGTH_M,
+        pitch_width_m=config.PITCH_WIDTH_M
+    )
+    
+    # Initialize scorebug renderer
+    scale_factor = max(1.0, height / 1080.0)  # Scale for resolution
+    renderer = ScorebugRenderer(
+        video_width=width,
+        video_height=height,
+        position=args.position,
+        scale_factor=scale_factor
+    )
+    
+    # Try H.264 encoding (browser-compatible), fall back to mp4v
+    try:
+        fourcc = cv2.VideoWriter_fourcc(*'avc1')  # H.264
+        writer = cv2.VideoWriter(str(output_path), fourcc, fps, (width, height))
+        if not writer.isOpened():
+            raise RuntimeError("avc1 codec not available")
+        print("Using H.264 (avc1) encoding")
+    except:
+        print("H.264 not available, falling back to mp4v")
+        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+        writer = cv2.VideoWriter(str(output_path), fourcc, fps, (width, height))
+    
+    if not writer.isOpened():
+        print(f"Error: Cannot open output video writer", file=sys.stderr)
+        sys.exit(1)
+    
+    # First pass: collect all detections to select target player
+    print("Pass 1: Detecting and tracking players...")
+    detections = []
+    frame_idx = 0
+    
+    pbar = tqdm(total=total_frames, desc="Detecting")
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        
+        timestamp = frame_idx / fps
+        
+        # Detect and track
+        persons, _ = tracker.detect_and_track(frame, frame_idx, imgsz=config.DEFAULT_IMGSZ)
+        
+        for person in persons:
+            track_id = person['track_id']
+            bbox = person['bbox']
+            
+            # Transform to pitch coordinates (foot position)
+            pitch_coords = homography.transform_foot_position(bbox)
+            if pitch_coords:
+                detection = {
+                    'frame': frame_idx,
+                    'timestamp': timestamp,
+                    'track_id': track_id,
+                    'class': 'player',
+                    'bbox': bbox,
+                    'pitch_x': pitch_coords[0],
+                    'pitch_y': pitch_coords[1]
+                }
+                detections.append(detection)
+        
+        frame_idx += 1
+        pbar.update(1)
+    
+    pbar.close()
+    cap.release()
+    
+    if not detections:
+        print("Error: No players detected in video", file=sys.stderr)
+        sys.exit(1)
+    
+    # Select target player
+    target_track_id = select_target_player(
+        detections,
+        target_track_id=args.track_id,
+        target_jersey=args.player,
+        homography=homography
+    )
+    
+    if target_track_id is None:
+        print("Error: Could not select target player", file=sys.stderr)
+        if args.player:
+            print(f"No player found with jersey number {args.player}", file=sys.stderr)
+        sys.exit(1)
+    
+    player_label = get_player_label(target_track_id, detections)
+    print(f"Target player: {player_label} (track_id={target_track_id})")
+    
+    # Second pass: render with scorebug
+    print("Pass 2: Rendering with scorebug...")
+    cap = cv2.VideoCapture(str(video_path))
+    
+    frame_idx = 0
+    pbar = tqdm(total=total_frames, desc="Rendering")
+    
+    # Group detections by frame
+    detections_by_frame = {}
+    for d in detections:
+        f = d['frame']
+        if f not in detections_by_frame:
+            detections_by_frame[f] = []
+        detections_by_frame[f].append(d)
+    
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        
+        timestamp = frame_idx / fps
+        
+        # Get detections for this frame
+        frame_detections = detections_by_frame.get(frame_idx, [])
+        target_detection = None
+        for d in frame_detections:
+            if d['track_id'] == target_track_id:
+                target_detection = d
+                break
+        
+        # Update distance accumulator
+        if target_detection:
+            distance_m = accumulator.add_position(
+                target_track_id,
+                target_detection['pitch_x'],
+                target_detection['pitch_y'],
+                timestamp
+            )
+        else:
+            # Player not visible, hold distance
+            distance_m = accumulator.get_distance(target_track_id)
+        
+        # Get speed if requested
+        speed_ms = None
+        if args.show_speed and target_detection:
+            speed_ms = accumulator.get_speed(target_track_id)
+        
+        # Render scorebug
+        frame = renderer.render(
+            frame,
+            player_label,
+            distance_m,
+            speed_ms
+        )
+        
+        writer.write(frame)
+        frame_idx += 1
+        pbar.update(1)
+    
+    pbar.close()
+    cap.release()
+    writer.release()
+    
+    # Print final stats
+    final_distance = accumulator.get_distance(target_track_id)
+    print(f"\n✓ Scorebug video saved: {output_path}")
+    print(f"Final distance: {final_distance / 1000.0:.2f} km")
+    
+    # Save metadata
+    meta_path = output_path.with_suffix('.json')
+    metadata = {
+        'video_path': str(video_path),
+        'output_path': str(output_path),
+        'target_player': player_label,
+        'target_track_id': target_track_id,
+        'final_distance_m': round(final_distance, 1),
+        'final_distance_km': round(final_distance / 1000.0, 2),
+        'fps': fps,
+        'total_frames': total_frames,
+        'calibration': args.calibration
+    }
+    with open(meta_path, 'w') as f:
+        json.dump(metadata, f, indent=2)
+    print(f"Metadata saved: {meta_path}")
+
+
+if __name__ == '__main__':
+    main()

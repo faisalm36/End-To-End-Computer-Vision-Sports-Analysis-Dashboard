@@ -7,7 +7,7 @@ import { ErrorBanner, NoticeBanner, Skeleton, StatusBadge } from '../components/
 import MatchScore from '../components/MatchScore';
 import VideoTags from '../components/VideoTags';
 import Dashboard from '../Dashboard';
-import { getVideo, getVideoStats, videoError, videoProgress } from '../lib/api';
+import { getVideo, getVideoStats, videoError, videoProgress, generateScorebug, getScorebugVideoUrl, getScorebugMetadata } from '../lib/api';
 import { formatDate, formatDuration, matchOf, videoTitle } from '../lib/format';
 import { VIDEO_TYPES } from '../lib/api';
 import { addEtaSample } from '../lib/progressSteps';
@@ -65,6 +65,125 @@ function VideoMetaChips({ video }) {
 }
 
 const backLink = `rounded text-body text-fg-muted hover:text-fg ${focusRing}`;
+
+function ScorebugSection({ videoId, stats }) {
+  const [scorebugUrl, setScorebugUrl] = useState(null);
+  const [scorebugMeta, setScorebugMeta] = useState(null);
+  const [generating, setGenerating] = useState(false);
+  const [error, setError] = useState(null);
+
+  useEffect(() => {
+    // Check if scorebug already exists
+    getScorebugMetadata(videoId)
+      .then((meta) => {
+        setScorebugMeta(meta);
+        const url = getScorebugVideoUrl(videoId);
+        setScorebugUrl(url);
+      })
+      .catch(() => {
+        // Scorebug doesn't exist yet
+        setScorebugMeta(null);
+        setScorebugUrl(null);
+      });
+  }, [videoId]);
+
+  const handleGenerate = async () => {
+    setGenerating(true);
+    setError(null);
+
+    try {
+      // Generate for the longest-tracked player (default)
+      await generateScorebug(videoId);
+      
+      // Poll for completion (simple approach)
+      setTimeout(() => {
+        getScorebugMetadata(videoId)
+          .then((meta) => {
+            setScorebugMeta(meta);
+            const url = getScorebugVideoUrl(videoId);
+            setScorebugUrl(url);
+            setGenerating(false);
+          })
+          .catch((err) => {
+            setError('Failed to generate scorebug video');
+            setGenerating(false);
+          });
+      }, 2000);
+    } catch (err) {
+      setError(err?.message || 'Failed to generate scorebug');
+      setGenerating(false);
+    }
+  };
+
+  if (!scorebugUrl && !generating && !error) {
+    // Show generate button
+    return (
+      <div className={`${card} p-5 sm:p-6 mt-6`}>
+        <h2 className="text-title text-fg">Distance Scorebug</h2>
+        <p className="mt-2 text-body text-fg-secondary">
+          Generate a video with live distance tracking overlaid on the footage.
+        </p>
+        <button
+          type="button"
+          onClick={handleGenerate}
+          className={`${btn.primary} mt-4`}
+        >
+          Generate Distance Scorebug
+        </button>
+      </div>
+    );
+  }
+
+  if (generating) {
+    return (
+      <div className={`${card} p-5 sm:p-6 mt-6`}>
+        <h2 className="text-title text-fg">Distance Scorebug</h2>
+        <p className="mt-2 text-body text-fg-secondary">Generating scorebug video...</p>
+      </div>
+    );
+  }
+
+  if (error) {
+    return (
+      <div className={`${card} p-5 sm:p-6 mt-6`}>
+        <h2 className="text-title text-fg">Distance Scorebug</h2>
+        <ErrorBanner className="mt-2" title="Failed to generate">
+          {error}
+        </ErrorBanner>
+        <button
+          type="button"
+          onClick={handleGenerate}
+          className={`${btn.secondary} mt-4`}
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
+
+  if (scorebugUrl && scorebugMeta) {
+    return (
+      <div className={`${card} p-5 sm:p-6 mt-6`}>
+        <h2 className="text-title text-fg">Distance Scorebug</h2>
+        <p className="mt-2 text-body text-fg-secondary">
+          Player {scorebugMeta.target_player} - Final distance: {scorebugMeta.final_distance_km} km
+        </p>
+        <div className="mt-4">
+          <video
+            controls
+            className="w-full rounded-lg"
+            src={scorebugUrl}
+            style={{ maxHeight: '600px' }}
+          >
+            Your browser does not support the video tag.
+          </video>
+        </div>
+      </div>
+    );
+  }
+
+  return null;
+}
 
 export default function VideoResults() {
   const { id } = useParams();
@@ -211,47 +330,54 @@ export default function VideoResults() {
       .join(' · ') || 'Top speed, distance covered and a workload indicator for this match.';
 
   return (
-    <Dashboard
-      key={`${id}-${reloadKey}`}
-      players={stats}
-      sample={sample}
-      videoId={video?.id ?? id}
-      headerExtra={
-        <>
-          <VideoMetaChips video={video} />
-          {tagsEditor}
-        </>
-      }
-      title={title}
-      eyebrow="Match results"
-      subtitle={subtitle}
-      actions={
-        <>
-          {(isDemo || !sample) && (
-            <Link to={`/videos/${video?.id ?? id}/track`} className={`${btn.primary} h-9 px-3`}>
-              Track a player
+    <>
+      <Dashboard
+        key={`${id}-${reloadKey}`}
+        players={stats}
+        sample={sample}
+        videoId={video?.id ?? id}
+        headerExtra={
+          <>
+            <VideoMetaChips video={video} />
+            {tagsEditor}
+          </>
+        }
+        title={title}
+        eyebrow="Match results"
+        subtitle={subtitle}
+        actions={
+          <>
+            {(isDemo || !sample) && (
+              <Link to={`/videos/${video?.id ?? id}/track`} className={`${btn.primary} h-9 px-3`}>
+                Track a player
+              </Link>
+            )}
+            <Link to="/profile" className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-sm font-medium text-slate-200 transition hover:border-slate-500 hover:text-white">
+              All uploads
             </Link>
-          )}
-          <Link to="/profile" className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-sm font-medium text-slate-200 transition hover:border-slate-500 hover:text-white">
-            All uploads
-          </Link>
-        </>
-      }
-      notice={
-        sample ? (
-          <NoticeBanner
-            action={
-              !isDemo && (
-                <button type="button" onClick={retry} className={`${btn.secondary} h-9 shrink-0`}>
-                  Retry
-                </button>
-              )
-            }
-          >
-            {isDemo ? 'Demo mode: showing sample data.' : 'Backend not reachable, showing sample data.'}
-          </NoticeBanner>
-        ) : null
-      }
-    />
+          </>
+        }
+        notice={
+          sample ? (
+            <NoticeBanner
+              action={
+                !isDemo && (
+                  <button type="button" onClick={retry} className={`${btn.secondary} h-9 shrink-0`}>
+                    Retry
+                  </button>
+                )
+              }
+            >
+              {isDemo ? 'Demo mode: showing sample data.' : 'Backend not reachable, showing sample data.'}
+            </NoticeBanner>
+          ) : null
+        }
+      />
+      {!sample && !isDemo && video && video.status === 'done' && (
+        <div className={container}>
+          <ScorebugSection videoId={video.id} stats={stats} />
+        </div>
+      )}
+    </>
   );
 }

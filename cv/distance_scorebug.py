@@ -1,0 +1,396 @@
+"""Distance scorebug: render live distance covered overlays on video frames."""
+
+import cv2
+import numpy as np
+from typing import List, Dict, Tuple, Optional
+from collections import deque
+from scipy.ndimage import uniform_filter1d
+
+
+class DistanceAccumulator:
+    """Accumulate distance per tracked player with jitter guards and smoothing."""
+    
+    def __init__(
+        self,
+        fps: float = 30.0,
+        max_speed_ms: float = 11.0,  # ~40 km/h, physically plausible for sprints
+        smoothing_window: int = 3,
+        pitch_length_m: float = 105.0,
+        pitch_width_m: float = 68.0
+    ):
+        """Initialize distance accumulator.
+        
+        Args:
+            fps: Video frames per second
+            max_speed_ms: Maximum plausible speed in m/s (reject jumps above this)
+            smoothing_window: Number of frames to smooth positions (reduce jitter)
+            pitch_length_m: Pitch length in meters
+            pitch_width_m: Pitch width in meters
+        """
+        self.fps = fps
+        self.max_speed_ms = max_speed_ms
+        self.smoothing_window = smoothing_window
+        self.pitch_length_m = pitch_length_m
+        self.pitch_width_m = pitch_width_m
+        
+        # Per-player state: track_id -> {positions, distances, cumulative_distance, last_valid_pos}
+        self.player_state: Dict[int, Dict] = {}
+    
+    def add_position(
+        self,
+        track_id: int,
+        pitch_x: float,
+        pitch_y: float,
+        timestamp: float
+    ) -> float:
+        """Add position for a player and return cumulative distance.
+        
+        Args:
+            track_id: Player track ID
+            pitch_x: Pitch x coordinate in meters (foot position)
+            pitch_y: Pitch y coordinate in meters (foot position)
+            timestamp: Timestamp in seconds
+        
+        Returns:
+            Cumulative distance in meters
+        """
+        # Initialize state for new track
+        if track_id not in self.player_state:
+            self.player_state[track_id] = {
+                'positions': deque(maxlen=self.smoothing_window),
+                'timestamps': deque(maxlen=self.smoothing_window),
+                'cumulative_distance': 0.0,
+                'last_valid_pos': None,
+                'last_valid_time': None
+            }
+        
+        state = self.player_state[track_id]
+        
+        # Clamp to pitch bounds (with small margin for detection errors)
+        pitch_x = np.clip(pitch_x, -5.0, self.pitch_length_m + 5.0)
+        pitch_y = np.clip(pitch_y, -5.0, self.pitch_width_m + 5.0)
+        
+        # Add to position buffer
+        state['positions'].append((pitch_x, pitch_y))
+        state['timestamps'].append(timestamp)
+        
+        # Need at least 2 positions to compute distance
+        if len(state['positions']) < 2:
+            state['last_valid_pos'] = (pitch_x, pitch_y)
+            state['last_valid_time'] = timestamp
+            return state['cumulative_distance']
+        
+        # Smooth positions to reduce jitter
+        positions_array = np.array(state['positions'])
+        if len(positions_array) >= self.smoothing_window:
+            smoothed = uniform_filter1d(positions_array, size=self.smoothing_window, axis=0, mode='nearest')
+            curr_smooth = smoothed[-1]
+            prev_smooth = smoothed[-2]
+        else:
+            # Not enough for full smoothing, use raw
+            curr_smooth = positions_array[-1]
+            prev_smooth = positions_array[-2]
+        
+        # Compute distance from previous smoothed position
+        dx = curr_smooth[0] - prev_smooth[0]
+        dy = curr_smooth[1] - prev_smooth[1]
+        distance_m = np.sqrt(dx**2 + dy**2)
+        
+        # Time delta
+        dt = state['timestamps'][-1] - state['timestamps'][-2]
+        
+        # Reject physically impossible jumps (teleportation / detection error)
+        if dt > 0:
+            speed_ms = distance_m / dt
+            if speed_ms > self.max_speed_ms:
+                # Reject this segment, don't accumulate
+                return state['cumulative_distance']
+        
+        # Accumulate distance
+        state['cumulative_distance'] += distance_m
+        state['last_valid_pos'] = curr_smooth
+        state['last_valid_time'] = timestamp
+        
+        return state['cumulative_distance']
+    
+    def get_distance(self, track_id: int) -> float:
+        """Get cumulative distance for a player.
+        
+        Args:
+            track_id: Player track ID
+        
+        Returns:
+            Cumulative distance in meters
+        """
+        if track_id not in self.player_state:
+            return 0.0
+        return self.player_state[track_id]['cumulative_distance']
+    
+    def get_speed(self, track_id: int) -> Optional[float]:
+        """Get current speed estimate for a player.
+        
+        Args:
+            track_id: Player track ID
+        
+        Returns:
+            Current speed in m/s, or None if not available
+        """
+        if track_id not in self.player_state:
+            return None
+        
+        state = self.player_state[track_id]
+        if len(state['positions']) < 2:
+            return None
+        
+        # Speed from last two smoothed positions
+        positions_array = np.array(state['positions'])
+        if len(positions_array) >= self.smoothing_window:
+            smoothed = uniform_filter1d(positions_array, size=self.smoothing_window, axis=0, mode='nearest')
+            curr_smooth = smoothed[-1]
+            prev_smooth = smoothed[-2]
+        else:
+            curr_smooth = positions_array[-1]
+            prev_smooth = positions_array[-2]
+        
+        dx = curr_smooth[0] - prev_smooth[0]
+        dy = curr_smooth[1] - prev_smooth[1]
+        distance_m = np.sqrt(dx**2 + dy**2)
+        
+        dt = state['timestamps'][-1] - state['timestamps'][-2]
+        if dt <= 0:
+            return None
+        
+        speed_ms = distance_m / dt
+        return speed_ms if speed_ms <= self.max_speed_ms else None
+
+
+class ScorebugRenderer:
+    """Render distance scorebug on video frames."""
+    
+    def __init__(
+        self,
+        video_width: int,
+        video_height: int,
+        position: str = "bottom-left",
+        scale_factor: float = 1.0
+    ):
+        """Initialize scorebug renderer.
+        
+        Args:
+            video_width: Video width in pixels
+            video_height: Video height in pixels
+            position: Position of scorebug ("bottom-left", "bottom-right", "top-left", "top-right")
+            scale_factor: Scale factor for scorebug size (1.0 = default, 2.0 = 2x larger for 4K)
+        """
+        self.video_width = video_width
+        self.video_height = video_height
+        self.position = position
+        self.scale_factor = scale_factor
+        
+        # Base sizes (scaled by video resolution)
+        self.base_font_scale = 0.6 * scale_factor
+        self.base_thickness = 2 if scale_factor >= 1.5 else 1
+        self.base_padding = int(10 * scale_factor)
+        self.base_margin = int(20 * scale_factor)
+        
+    def render(
+        self,
+        frame: np.ndarray,
+        player_label: str,
+        distance_m: float,
+        speed_ms: Optional[float] = None
+    ) -> np.ndarray:
+        """Render scorebug on frame.
+        
+        Args:
+            frame: Video frame (BGR)
+            player_label: Player label (name, number, or ID)
+            distance_m: Distance covered in meters
+            speed_ms: Optional current speed in m/s
+        
+        Returns:
+            Frame with scorebug rendered
+        """
+        # Build text lines
+        lines = [
+            player_label,
+            f"{distance_m / 1000.0:.1f} km"
+        ]
+        if speed_ms is not None:
+            speed_kmh = speed_ms * 3.6
+            lines.append(f"{speed_kmh:.1f} km/h")
+        
+        # Measure text
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        font_scale = self.base_font_scale
+        thickness = self.base_thickness
+        
+        line_heights = []
+        line_widths = []
+        for line in lines:
+            (w, h), baseline = cv2.getTextSize(line, font, font_scale, thickness)
+            line_heights.append(h + baseline)
+            line_widths.append(w)
+        
+        max_width = max(line_widths)
+        total_height = sum(line_heights) + (len(lines) - 1) * self.base_padding // 2
+        
+        # Box dimensions
+        box_width = max_width + 2 * self.base_padding
+        box_height = total_height + 2 * self.base_padding
+        
+        # Position
+        if self.position == "bottom-left":
+            x = self.base_margin
+            y = self.video_height - self.base_margin - box_height
+        elif self.position == "bottom-right":
+            x = self.video_width - self.base_margin - box_width
+            y = self.video_height - self.base_margin - box_height
+        elif self.position == "top-left":
+            x = self.base_margin
+            y = self.base_margin
+        else:  # top-right
+            x = self.video_width - self.base_margin - box_width
+            y = self.base_margin
+        
+        # Clamp to frame bounds
+        x = max(0, min(x, self.video_width - box_width))
+        y = max(0, min(y, self.video_height - box_height))
+        
+        # Draw semi-transparent rounded box
+        overlay = frame.copy()
+        
+        # Rounded rectangle (approximate with cv2.rectangle + corner circles)
+        corner_radius = int(8 * self.scale_factor)
+        
+        # Main rectangle
+        cv2.rectangle(
+            overlay,
+            (x + corner_radius, y),
+            (x + box_width - corner_radius, y + box_height),
+            (0, 0, 0),
+            -1
+        )
+        cv2.rectangle(
+            overlay,
+            (x, y + corner_radius),
+            (x + box_width, y + box_height - corner_radius),
+            (0, 0, 0),
+            -1
+        )
+        
+        # Corner circles
+        cv2.circle(overlay, (x + corner_radius, y + corner_radius), corner_radius, (0, 0, 0), -1)
+        cv2.circle(overlay, (x + box_width - corner_radius, y + corner_radius), corner_radius, (0, 0, 0), -1)
+        cv2.circle(overlay, (x + corner_radius, y + box_height - corner_radius), corner_radius, (0, 0, 0), -1)
+        cv2.circle(overlay, (x + box_width - corner_radius, y + box_height - corner_radius), corner_radius, (0, 0, 0), -1)
+        
+        # Blend with transparency
+        alpha = 0.75
+        frame = cv2.addWeighted(overlay, alpha, frame, 1 - alpha, 0)
+        
+        # Draw text lines
+        text_y = y + self.base_padding + line_heights[0]
+        for i, line in enumerate(lines):
+            # Center text in box
+            text_x = x + self.base_padding
+            
+            # First line (player label) in bold white
+            if i == 0:
+                color = (255, 255, 255)
+                line_thickness = thickness + 1
+            else:
+                color = (200, 200, 200)
+                line_thickness = thickness
+            
+            cv2.putText(
+                frame,
+                line,
+                (text_x, text_y),
+                font,
+                font_scale,
+                color,
+                line_thickness,
+                cv2.LINE_AA
+            )
+            
+            if i < len(lines) - 1:
+                text_y += line_heights[i] + self.base_padding // 2
+        
+        return frame
+
+
+def select_target_player(
+    detections: List[Dict],
+    target_track_id: Optional[int] = None,
+    target_jersey: Optional[int] = None,
+    homography = None
+) -> Optional[int]:
+    """Select target player from detections.
+    
+    Args:
+        detections: List of detection dicts with track_id, jersey_number, etc.
+        target_track_id: Optional track ID to select
+        target_jersey: Optional jersey number to select
+        homography: Optional homography transform (to validate pitch coords)
+    
+    Returns:
+        Selected track_id, or None if no suitable target
+    """
+    # Filter player detections (exclude ball)
+    player_detections = [d for d in detections if d.get('class') == 'player' and d.get('track_id', -1) > 0]
+    
+    if not player_detections:
+        return None
+    
+    # If track_id specified, use it
+    if target_track_id is not None:
+        if any(d['track_id'] == target_track_id for d in player_detections):
+            return target_track_id
+        return None
+    
+    # If jersey specified, find matching player
+    if target_jersey is not None:
+        candidates = [d for d in player_detections if d.get('jersey_number') == target_jersey]
+        if candidates:
+            # Return most frequent track_id with this jersey
+            track_ids = [d['track_id'] for d in candidates]
+            return max(set(track_ids), key=track_ids.count)
+        return None
+    
+    # Default: select longest-tracked player (most frames)
+    track_counts = {}
+    for d in player_detections:
+        tid = d['track_id']
+        track_counts[tid] = track_counts.get(tid, 0) + 1
+    
+    return max(track_counts, key=track_counts.get)
+
+
+def get_player_label(
+    track_id: int,
+    detections: List[Dict]
+) -> str:
+    """Get player label for scorebug.
+    
+    Args:
+        track_id: Player track ID
+        detections: List of detection dicts
+    
+    Returns:
+        Player label string (jersey number, name, or ID)
+    """
+    # Find detections for this player
+    player_detections = [d for d in detections if d.get('track_id') == track_id]
+    
+    if not player_detections:
+        return f"Player #{track_id}"
+    
+    # Try jersey number
+    jerseys = [d.get('jersey_number') for d in player_detections if d.get('jersey_number') is not None]
+    if jerseys:
+        jersey = max(set(jerseys), key=jerseys.count)
+        return f"#{jersey}"
+    
+    # Fallback to track ID
+    return f"Player {track_id}"

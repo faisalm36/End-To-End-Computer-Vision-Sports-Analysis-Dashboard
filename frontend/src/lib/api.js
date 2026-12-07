@@ -724,3 +724,24 @@ export function uploadAthleteCsv({ file, team_id, dry_run = false }, { signal } 
 
 export const listCsvUploads = (opts) => request('/api/uploads/csv', opts).then(normalizeCsvUploadList);
 export const deleteCsvUpload = (uploadId) => request(`/api/uploads/csv/${encodeURIComponent(uploadId)}`, { method: 'DELETE' });
+
+// ---------------------------------------------------------------------------
+// Distance scorebug
+// ---------------------------------------------------------------------------
+export function generateScorebug(videoId, { target_jersey, target_track_id, signal } = {}) {
+  const q = new URLSearchParams();
+  if (target_jersey != null) q.set('target_jersey', String(target_jersey));
+  if (target_track_id != null) q.set('target_track_id', String(target_track_id));
+  const qs = q.toString() ? `?${q}` : '';
+  return request(`/api/videos/${encodeURIComponent(videoId)}/scorebug${qs}`, { method: 'POST', signal });
+}
+
+export function getScorebugMetadata(videoId, opts) {
+  return request(`/api/videos/${encodeURIComponent(videoId)}/scorebug/metadata`, opts);
+}
+
+export function getScorebugVideoUrl(videoId) {
+  const token = getToken();
+  if (!token || isDemoToken(token)) return null;
+  return `${API_BASE}/api/videos/${encodeURIComponent(videoId)}/scorebug?token=${token}`;
+}

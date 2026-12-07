@@ -507,3 +507,108 @@ def delete_video_tag(video_id: int, key: str = Query(...), value: Optional[str] 
     tagging.remove_tags(db, user.user_id, v.match_id, key, value)
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ---------------------------------------------------------------- distance scorebug
+@router.post("/{video_id}/scorebug", status_code=status.HTTP_202_ACCEPTED)
+def generate_scorebug(
+    video_id: int,
+    target_jersey: Optional[int] = Query(None, description="Jersey number to track"),
+    target_track_id: Optional[int] = Query(None, description="Track ID to track"),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user)
+):
+    """Generate distance scorebug video for a processed match.
+    
+    Returns 202 Accepted and generates the video asynchronously if not already generated.
+    Returns 409 if video is not processed yet."""
+    v = _get_user_video(db, user, video_id)
+    
+    if v.processing_status != "done":
+        return JSONResponse(
+            status_code=409,
+            content={"detail": "Video must be processed before generating scorebug"}
+        )
+    
+    # Check if scorebug already exists
+    output_dir = Path(settings.CV_OUTPUT_DIR) / f"video_{video_id}"
+    scorebug_path = output_dir / "scorebug.mp4"
+    
+    if scorebug_path.exists():
+        return JSONResponse(
+            status_code=200,
+            content={"detail": "Scorebug already exists", "url": f"/api/videos/{video_id}/scorebug"}
+        )
+    
+    # Generate scorebug (synchronous for now, could be made async)
+    from scorebug import generate_scorebug_video
+    
+    result = generate_scorebug_video(
+        v,
+        output_dir,
+        target_jersey=target_jersey,
+        target_track_id=target_track_id
+    )
+    
+    if result is None:
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Failed to generate scorebug video. Check logs for details."}
+        )
+    
+    return JSONResponse(
+        status_code=202,
+        content={"detail": "Scorebug generated", "url": f"/api/videos/{video_id}/scorebug"}
+    )
+
+
+@router.get("/{video_id}/scorebug")
+def get_scorebug_video(
+    video_id: int,
+    token: str = Query(..., description="Media token"),
+    request: Request = None,
+    db: Session = Depends(get_db)
+):
+    """Stream the distance scorebug video."""
+    # Verify token and get user
+    user = media_user(token, f"scorebug:{video_id}")
+    if user is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    
+    # Get video
+    v = db.scalar(
+        select(MatchVideo).where(MatchVideo.video_id == video_id, MatchVideo.user_id == user.user_id)
+    )
+    if v is None:
+        raise HTTPException(status_code=404, detail="Video not found")
+    
+    # Get scorebug video path
+    output_dir = Path(settings.CV_OUTPUT_DIR) / f"video_{video_id}"
+    scorebug_path = output_dir / "scorebug.mp4"
+    
+    if not scorebug_path.exists():
+        raise HTTPException(status_code=404, detail="Scorebug video not found. Generate it first with POST /api/videos/{video_id}/scorebug")
+    
+    # Stream with range support
+    return ranged_file_response(scorebug_path, request, "video/mp4")
+
+
+@router.get("/{video_id}/scorebug/metadata")
+def get_scorebug_metadata(
+    video_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user)
+):
+    """Get metadata for the scorebug video (target player, distance, etc.)."""
+    v = _get_user_video(db, user, video_id)
+    
+    output_dir = Path(settings.CV_OUTPUT_DIR) / f"video_{video_id}"
+    meta_path = output_dir / "scorebug.json"
+    
+    if not meta_path.exists():
+        raise HTTPException(status_code=404, detail="Scorebug metadata not found")
+    
+    with open(meta_path) as f:
+        metadata = json.load(f)
+    
+    return metadata
