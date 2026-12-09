@@ -211,7 +211,8 @@ def main():
                 'foot': (foot_x, foot_y),
                 'pitch': (pitch_x, pitch_y),
                 'confidence': confidence,
-                'frame_idx': frame_idx
+                'frame_idx': frame_idx,
+                'class': 'player'  # Mark as player for select_target_player
             })
         
         all_detections.append(frame_dets)
@@ -265,6 +266,16 @@ def main():
         )
         print(f"Target: Track ID {target_track_id} (longest-tracked)")
     
+    # Error if no target found
+    if target_track_id is None:
+        print("\nERROR: No target player found in video", file=sys.stderr)
+        print("No valid player detections with track IDs", file=sys.stderr)
+        print("Possible causes:", file=sys.stderr)
+        print("  - Video has no people visible", file=sys.stderr)
+        print("  - Detection confidence too low", file=sys.stderr)
+        print("  - Tracking failed to assign IDs", file=sys.stderr)
+        sys.exit(1)
+    
     # Pass 2: Track target player through ID switches, accumulate distance
     print("\nPass 2: Target tracking & distance accumulation...")
     
@@ -274,7 +285,9 @@ def main():
         max_speed_ms=11.0,
         smoothing_window=3,
         pitch_length_m=pitch_length,
-        pitch_width_m=pitch_width
+        pitch_width_m=pitch_width,
+        use_bbox_scaling=use_estimated,  # Use bbox-based scaling for estimated mode
+        typical_player_height_m=1.75
     )
     
     # Track target through video
@@ -386,15 +399,30 @@ def main():
             
             if target_det:
                 # Accumulate distance
-                pitch_x, pitch_y = target_det['pitch']
                 timestamp = frame_idx / fps
                 
-                cumulative_distance = accumulator.add_position(
-                    track_id=0,  # Use single ID for accumulator
-                    pitch_x=pitch_x,
-                    pitch_y=pitch_y,
-                    timestamp=timestamp
-                )
+                if use_estimated:
+                    # Use pixel coordinates and bbox height for estimated mode
+                    foot_x, foot_y = target_det['foot']
+                    bbox = target_det['bbox']
+                    bbox_height = bbox[3] - bbox[1]  # y2 - y1
+                    
+                    cumulative_distance = accumulator.add_position(
+                        track_id=0,
+                        pitch_x=foot_x,  # Pass pixel coords
+                        pitch_y=foot_y,
+                        timestamp=timestamp,
+                        bbox_height=bbox_height
+                    )
+                else:
+                    # Use pitch coordinates for calibrated mode
+                    pitch_x, pitch_y = target_det['pitch']
+                    cumulative_distance = accumulator.add_position(
+                        track_id=0,
+                        pitch_x=pitch_x,
+                        pitch_y=pitch_y,
+                        timestamp=timestamp
+                    )
                 
                 # Get current speed
                 speed_ms = accumulator.get_speed(track_id=0)

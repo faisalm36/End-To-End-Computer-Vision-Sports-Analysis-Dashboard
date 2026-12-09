@@ -432,5 +432,59 @@ class TestSinglePlayerRequirements(unittest.TestCase):
             self.assertLess(speed_kmh, 50.0)
 
 
+class TestScorebugFormatCompatibility(unittest.TestCase):
+    """Test select_target_player with scorebug.py output format."""
+    
+    def test_select_from_scorebug_format(self):
+        """Test select_target_player with detections shaped like scorebug.py Pass 1 output."""
+        # Exact format from scorebug.py Pass 1
+        detections = [
+            {
+                'track_id': 1,
+                'bbox': [100, 200, 150, 400],
+                'foot': (125, 400),
+                'pitch': (50.0, 30.0),
+                'confidence': 0.9,
+                'frame_idx': 0,
+                'class': 'player'
+            },
+            {
+                'track_id': 1,
+                'bbox': [105, 205, 155, 405],
+                'foot': (130, 405),
+                'pitch': (51.0, 30.5),
+                'confidence': 0.9,
+                'frame_idx': 1,
+                'class': 'player'
+            },
+            {
+                'track_id': 2,
+                'bbox': [300, 150, 350, 350],
+                'foot': (325, 350),
+                'pitch': (70.0, 25.0),
+                'confidence': 0.85,
+                'frame_idx': 0,
+                'class': 'player'
+            },
+        ]
+        
+        # Should select track 1 (most frames)
+        result = select_target_player(detections)
+        self.assertEqual(result, 1, "Should select longest-tracked player")
+    
+    def test_select_missing_class_key(self):
+        """Test that missing 'class' key is treated as player."""
+        # Format without 'class' key (old format or missing)
+        detections = [
+            {'track_id': 5, 'frame': 0},
+            {'track_id': 5, 'frame': 1},
+            {'track_id': 5, 'frame': 2},
+        ]
+        
+        # Should still find the player
+        result = select_target_player(detections)
+        self.assertEqual(result, 5, "Missing 'class' key should be treated as player")
+
+
 if __name__ == '__main__':
     unittest.main()

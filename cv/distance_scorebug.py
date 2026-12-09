@@ -20,7 +20,9 @@ class DistanceAccumulator:
         max_speed_ms: float = 11.0,  # ~40 km/h, physically plausible for sprints
         smoothing_window: int = 3,
         pitch_length_m: float = 105.0,
-        pitch_width_m: float = 68.0
+        pitch_width_m: float = 68.0,
+        use_bbox_scaling: bool = False,
+        typical_player_height_m: float = 1.75
     ):
         """Initialize distance accumulator.
         
@@ -36,6 +38,8 @@ class DistanceAccumulator:
         self.smoothing_window = smoothing_window
         self.pitch_length_m = pitch_length_m
         self.pitch_width_m = pitch_width_m
+        self.use_bbox_scaling = use_bbox_scaling
+        self.typical_player_height_m = typical_player_height_m
         
         # Per-player state: track_id -> {positions, distances, cumulative_distance, last_valid_pos}
         self.player_state: Dict[int, Dict] = {}
@@ -45,15 +49,17 @@ class DistanceAccumulator:
         track_id: int,
         pitch_x: float,
         pitch_y: float,
-        timestamp: float
+        timestamp: float,
+        bbox_height: Optional[float] = None
     ) -> float:
         """Add position for a player and return cumulative distance.
         
         Args:
             track_id: Player track ID
-            pitch_x: Pitch x coordinate in meters (foot position)
-            pitch_y: Pitch y coordinate in meters (foot position)
+            pitch_x: Pitch x coordinate in meters (foot position) OR pixel x if use_bbox_scaling
+            pitch_y: Pitch y coordinate in meters (foot position) OR pixel y if use_bbox_scaling
             timestamp: Timestamp in seconds
+            bbox_height: Height of player bbox in pixels (required if use_bbox_scaling)
         
         Returns:
             Cumulative distance in meters
@@ -63,6 +69,7 @@ class DistanceAccumulator:
             self.player_state[track_id] = {
                 'positions': deque(maxlen=self.smoothing_window),
                 'timestamps': deque(maxlen=self.smoothing_window),
+                'bbox_heights': deque(maxlen=20) if self.use_bbox_scaling else None,  # Rolling window for median
                 'cumulative_distance': 0.0,
                 'last_valid_pos': None,
                 'last_valid_time': None,
@@ -71,9 +78,14 @@ class DistanceAccumulator:
         
         state = self.player_state[track_id]
         
-        # Clamp to pitch bounds (with small margin for detection errors)
-        pitch_x = np.clip(pitch_x, -5.0, self.pitch_length_m + 5.0)
-        pitch_y = np.clip(pitch_y, -5.0, self.pitch_width_m + 5.0)
+        # For bbox scaling mode, store bbox height
+        if self.use_bbox_scaling and bbox_height is not None:
+            state['bbox_heights'].append(bbox_height)
+        
+        # Clamp to bounds (pitch bounds for calibrated, or no clamping for pixel coords)
+        if not self.use_bbox_scaling:
+            pitch_x = np.clip(pitch_x, -5.0, self.pitch_length_m + 5.0)
+            pitch_y = np.clip(pitch_y, -5.0, self.pitch_width_m + 5.0)
         
         # Add to position buffer
         state['positions'].append((pitch_x, pitch_y))
@@ -99,7 +111,21 @@ class DistanceAccumulator:
         # Compute distance from previous smoothed position
         dx = curr_smooth[0] - prev_smooth[0]
         dy = curr_smooth[1] - prev_smooth[1]
-        distance_m = np.sqrt(dx**2 + dy**2)
+        distance_pixels = np.sqrt(dx**2 + dy**2)
+        
+        # Convert to meters
+        if self.use_bbox_scaling:
+            # Use median bbox height to get meters per pixel
+            if state['bbox_heights'] and len(state['bbox_heights']) > 0:
+                median_height = np.median(list(state['bbox_heights']))
+                meters_per_pixel = self.typical_player_height_m / max(median_height, 10.0)  # Avoid div by 0
+                distance_m = distance_pixels * meters_per_pixel
+            else:
+                # No bbox data yet, skip this frame
+                return state['cumulative_distance']
+        else:
+            # Already in meters
+            distance_m = distance_pixels
         
         # Time delta
         dt = state['timestamps'][-1] - state['timestamps'][-2]
@@ -370,8 +396,10 @@ def select_target_player(
     Returns:
         Selected track_id, or None if no suitable target
     """
-    # Filter player detections (exclude ball)
-    player_detections = [d for d in detections if d.get('class') == 'player' and d.get('track_id', -1) > 0]
+    # Filter player detections (exclude ball, treat missing class as player)
+    player_detections = [d for d in detections 
+                        if d.get('class', 'player') == 'player' 
+                        and d.get('track_id', -1) > 0]
     
     if not player_detections:
         return None
