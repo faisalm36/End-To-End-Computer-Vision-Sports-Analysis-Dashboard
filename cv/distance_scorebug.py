@@ -472,12 +472,46 @@ def select_target_player(
         return None
     
     # Default: select longest-tracked player (most frames)
-    track_counts = {}
+    # Filter out non-players: referees/linesmen are typically outliers in size or color
+    
+    # Compute median bbox size for each track
+    track_data = {}
     for d in player_detections:
         tid = d['track_id']
-        track_counts[tid] = track_counts.get(tid, 0) + 1
+        if tid not in track_data:
+            track_data[tid] = {'count': 0, 'sizes': []}
+        track_data[tid]['count'] += 1
+        bbox = d.get('bbox')
+        if bbox:
+            height = bbox[3] - bbox[1]
+            track_data[tid]['sizes'].append(height)
     
-    return max(track_counts, key=track_counts.get)
+    # Compute median bbox height for each track
+    for tid, data in track_data.items():
+        if data['sizes']:
+            data['median_height'] = np.median(data['sizes'])
+        else:
+            data['median_height'] = 0
+    
+    # Find typical player size range (exclude outliers like referees)
+    all_medians = [data['median_height'] for data in track_data.values() if data['median_height'] > 0]
+    if all_medians:
+        global_median = np.median(all_medians)
+        # Referees/linesmen are often 1.3-1.5x typical player size (or much smaller if distant)
+        # Keep tracks within 0.6x to 1.4x of global median
+        min_size = global_median * 0.6
+        max_size = global_median * 1.4
+        
+        # Filter tracks in typical size range
+        typical_tracks = {tid: data for tid, data in track_data.items()
+                         if min_size <= data['median_height'] <= max_size}
+        
+        if typical_tracks:
+            # Return longest-tracked player in typical size range
+            return max(typical_tracks, key=lambda tid: typical_tracks[tid]['count'])
+    
+    # Fallback: longest-tracked overall
+    return max(track_data, key=lambda tid: track_data[tid]['count'])
 
 
 def get_player_label(
