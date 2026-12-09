@@ -507,3 +507,218 @@ def delete_video_tag(video_id: int, key: str = Query(...), value: Optional[str] 
     tagging.remove_tags(db, user.user_id, v.match_id, key, value)
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ---------------------------------------------------------------- distance scorebug
+@router.post("/{video_id}/scorebug", status_code=status.HTTP_202_ACCEPTED)
+def generate_scorebug(
+    video_id: int,
+    target_jersey: Optional[int] = Query(None, description="Jersey number to track"),
+    target_track_id: Optional[int] = Query(None, description="Track ID to track"),
+    force: bool = Query(False, description="Force regeneration even if scorebug exists"),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user)
+):
+    """Generate distance scorebug video for a processed match.
+    
+    Returns 202 Accepted and generates the video synchronously.
+    Returns 409 if video is not processed yet.
+    Returns 500 if generation fails.
+    
+    If force=true or target differs from existing metadata, regenerates the scorebug."""
+    v = _get_user_video(db, user, video_id)
+    
+    if v.processing_status != "done":
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": "Video must be processed before generating scorebug",
+                "status": v.processing_status
+            }
+        )
+    
+    # Check if scorebug already exists
+    output_dir = Path(settings.CV_OUTPUT_DIR) / f"video_{video_id}"
+    scorebug_path = output_dir / "scorebug.mp4"
+    meta_path = output_dir / "scorebug_metadata.json"
+    old_meta_path = output_dir / "scorebug.json"
+    
+    should_regenerate = force
+    
+    # Check if target differs from existing metadata
+    if scorebug_path.exists() and not force:
+        existing_meta_path = meta_path if meta_path.exists() else (old_meta_path if old_meta_path.exists() else None)
+        if existing_meta_path:
+            try:
+                with open(existing_meta_path) as f:
+                    existing_meta = json.load(f)
+                
+                # Compare target parameters
+                existing_jersey = existing_meta.get('target_jersey')
+                existing_track_id = existing_meta.get('target_track_id')
+                
+                if target_jersey is not None and target_jersey != existing_jersey:
+                    should_regenerate = True
+                elif target_track_id is not None and target_track_id != existing_track_id:
+                    should_regenerate = True
+            except Exception as e:
+                log.warning(f"Failed to read existing scorebug metadata: {e}")
+                should_regenerate = True
+    
+    if scorebug_path.exists() and not should_regenerate:
+        return JSONResponse(
+            status_code=200,
+            content={
+                "detail": "Scorebug already exists",
+                "url": f"/api/videos/{video_id}/scorebug"
+            }
+        )
+    
+    # Generate scorebug (synchronous, uses subprocess like main pipeline)
+    from scorebug import generate_scorebug_video
+    
+    # Write to temp files and atomically replace (don't leave old file looking new on failure)
+    import tempfile
+    import time
+    
+    temp_video = None
+    temp_meta = None
+    
+    try:
+        # Create temp files in same directory for atomic rename
+        with tempfile.NamedTemporaryFile(mode='wb', suffix='.mp4', dir=output_dir, delete=False) as f:
+            temp_video = Path(f.name)
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.json', dir=output_dir, delete=False) as f:
+            temp_meta = Path(f.name)
+        
+        result_path, error_msg = generate_scorebug_video(
+            v,
+            output_dir,
+            target_jersey=target_jersey,
+            target_track_id=target_track_id,
+            output_path=temp_video,
+            metadata_path=temp_meta
+        )
+        
+        if result_path is None:
+            # Clean up temp files on failure
+            if temp_video and temp_video.exists():
+                temp_video.unlink()
+            if temp_meta and temp_meta.exists():
+                temp_meta.unlink()
+            
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "detail": error_msg or "Failed to generate scorebug video",
+                    "error_type": "generation_failed"
+                }
+            )
+        
+        # Add generated_at timestamp to metadata for cache busting
+        if temp_meta.exists():
+            with open(temp_meta) as f:
+                metadata = json.load(f)
+            metadata['generated_at'] = time.time()
+            with open(temp_meta, 'w') as f:
+                json.dump(metadata, f, indent=2)
+        
+        # Atomically replace old files
+        temp_video.rename(scorebug_path)
+        temp_meta.rename(meta_path)
+        
+        # Clean up old metadata file if exists
+        if old_meta_path.exists() and old_meta_path != meta_path:
+            try:
+                old_meta_path.unlink()
+            except:
+                pass
+    
+    except Exception as e:
+        # Clean up temp files on any error
+        if temp_video and temp_video.exists():
+            try:
+                temp_video.unlink()
+            except:
+                pass
+        if temp_meta and temp_meta.exists():
+            try:
+                temp_meta.unlink()
+            except:
+                pass
+        
+        log.error(f"Error generating scorebug: {e}", exc_info=True)
+        return JSONResponse(
+            status_code=500,
+            content={
+                "detail": f"Internal error: {str(e)}",
+                "error_type": "generation_failed"
+            }
+        )
+    
+    return JSONResponse(
+        status_code=202,
+        content={
+            "detail": "Scorebug generated successfully",
+            "url": f"/api/videos/{video_id}/scorebug"
+        }
+    )
+
+
+@router.head("/{video_id}/scorebug", include_in_schema=False)
+@router.get("/{video_id}/scorebug", response_class=Response,
+            responses={200: {"content": {"video/mp4": {}}}, 206: {"description": "Partial content (Range)"},
+                       401: {"description": "No/invalid/expired auth"}, 404: {"description": "Video not found"},
+                       416: {"description": "Range not satisfiable"}})
+def get_scorebug_video(
+    video_id: int,
+    request: Request,
+    token: Optional[str] = Query(None, description="Access or media token"),
+    bearer: Optional[str] = Depends(oauth2_optional),
+    db: Session = Depends(get_db)
+):
+    """Stream the distance scorebug video. Auth: Bearer access token, or ?token= (access or media token).
+    Full HTTP Range support (206/416, Accept-Ranges, ETag, If-Range) and HEAD."""
+    # Auth: same pattern as video_source endpoint
+    user_id = media_user(db, bearer, token, f"scorebug:{video_id}")
+    
+    # Get video
+    v = db.scalar(
+        select(MatchVideo).where(MatchVideo.video_id == video_id, MatchVideo.user_id == user_id)
+    )
+    if v is None:
+        raise HTTPException(status_code=404, detail="Video not found")
+    
+    # Get scorebug video path
+    output_dir = Path(settings.CV_OUTPUT_DIR) / f"video_{video_id}"
+    scorebug_path = output_dir / "scorebug.mp4"
+    
+    if not scorebug_path.exists():
+        raise HTTPException(status_code=404, detail="Scorebug video not found. Generate it first with POST /api/videos/{video_id}/scorebug")
+    
+    # Stream with range support (same as video_source)
+    return ranged_file_response(request, scorebug_path, "video/mp4")
+
+
+@router.get("/{video_id}/scorebug/metadata")
+def get_scorebug_metadata(
+    video_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user)
+):
+    """Get metadata for the scorebug video (target player, distance, max speed, etc.)."""
+    v = _get_user_video(db, user, video_id)
+    
+    output_dir = Path(settings.CV_OUTPUT_DIR) / f"video_{video_id}"
+    # Try new metadata filename first, fall back to old
+    meta_path = output_dir / "scorebug_metadata.json"
+    if not meta_path.exists():
+        meta_path = output_dir / "scorebug.json"
+    
+    if not meta_path.exists():
+        raise HTTPException(status_code=404, detail="Scorebug metadata not found")
+    
+    with open(meta_path) as f:
+        metadata = json.load(f)
+    
+    return metadata

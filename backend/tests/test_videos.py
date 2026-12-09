@@ -1,5 +1,6 @@
 import json
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -280,3 +281,124 @@ def test_real_pipeline_failure_recorded(client, alice, fake_cv_repo):
     v = upload(client, alice, content=FAKE_MP4 + b"FAIL").json()
     s = client.get(f"/api/videos/{v['video_id']}", headers=alice).json()
     assert s["status"] == "failed" and "exited with code 1" in s["error_message"] and "boom" in s["error_message"]
+
+
+def test_scorebug_video_streaming(client, alice, tmp_root):
+    """Test scorebug video streaming with access token and Range support."""
+    # Upload and process a video
+    r = upload(client, alice)
+    assert r.status_code == 202
+    video_id = r.json()["video_id"]
+    
+    # Wait for processing (stub mode is instant in TestClient)
+    s = client.get(f"/api/videos/{video_id}", headers=alice).json()
+    assert s["status"] == "done"
+    
+    # Create a fake scorebug video for testing
+    output_dir = Path(settings.CV_OUTPUT_DIR) / f"video_{video_id}"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    scorebug_path = output_dir / "scorebug.mp4"
+    
+    # Write a minimal MP4 file (just enough to have headers)
+    scorebug_path.write_bytes(FAKE_MP4)
+    
+    # Extract access token from alice headers
+    token = alice["Authorization"].split()[1]
+    
+    # Test streaming with access token (same as frontend sends)
+    response = client.get(f"/api/videos/{video_id}/scorebug?token={token}")
+    assert response.status_code == 200, f"Expected 200, got {response.status_code}: {response.text}"
+    assert response.headers["Content-Type"] == "video/mp4"
+    assert len(response.content) > 0
+    
+    # Test HEAD request
+    head_response = client.head(f"/api/videos/{video_id}/scorebug?token={token}")
+    assert head_response.status_code == 200
+    assert head_response.headers["Content-Type"] == "video/mp4"
+    
+    # Test Range request (for video seeking)
+    range_response = client.get(
+        f"/api/videos/{video_id}/scorebug?token={token}",
+        headers={"Range": "bytes=0-1023"}
+    )
+    assert range_response.status_code in (200, 206)  # 206 if Range supported, 200 if ignored
+    
+    # Test without token should fail
+    no_auth = client.get(f"/api/videos/{video_id}/scorebug")
+    assert no_auth.status_code == 401
+    
+    # Test with bearer token (also should work)
+    bearer_response = client.get(f"/api/videos/{video_id}/scorebug", headers=alice)
+    assert bearer_response.status_code == 200
+    assert bearer_response.headers["Content-Type"] == "video/mp4"
+    
+    # Test 404 when scorebug doesn't exist
+    r2 = upload(client, alice, data={**FORM, "title": "No scorebug"})
+    video_id_2 = r2.json()["video_id"]
+    not_found = client.get(f"/api/videos/{video_id_2}/scorebug?token={token}")
+    assert not_found.status_code == 404
+    assert "not found" in not_found.json()["detail"].lower()
+
+
+def test_scorebug_force_regeneration(client, alice, tmp_root, monkeypatch):
+    """Test scorebug force regeneration."""
+    from pathlib import Path
+    
+    # Upload and process a video
+    r = upload(client, alice)
+    assert r.status_code == 202
+    video_id = r.json()["video_id"]
+    
+    # Wait for processing
+    s = client.get(f"/api/videos/{video_id}", headers=alice).json()
+    assert s["status"] == "done"
+    
+    # Create output directory and fake scorebug
+    output_dir = Path(settings.CV_OUTPUT_DIR) / f"video_{video_id}"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    scorebug_path = output_dir / "scorebug.mp4"
+    meta_path = output_dir / "scorebug_metadata.json"
+    
+    # Write fake existing files
+    scorebug_path.write_bytes(FAKE_MP4)
+    meta_path.write_text('{"target_track_id": 5, "final_distance_m": 10.0, "generated_at": 1234567890}')
+    
+    # Mock generate_scorebug_video to track calls
+    call_count = []
+    
+    def mock_generate(video, out_dir, **kwargs):
+        call_count.append(kwargs)
+        # Write to output_path if provided (atomic replace mode)
+        output_path = kwargs.get('output_path') or (out_dir / "scorebug.mp4")
+        metadata_path = kwargs.get('metadata_path') or (out_dir / "scorebug_metadata.json")
+        output_path.write_bytes(FAKE_MP4 + b"NEW")
+        import json, time
+        metadata_path.write_text(json.dumps({
+            "target_track_id": kwargs.get('target_track_id') or 10,
+            "final_distance_m": 20.0,
+            "generated_at": time.time()
+        }))
+        return output_path, None
+    
+    import scorebug
+    monkeypatch.setattr("scorebug.generate_scorebug_video", mock_generate)
+    
+    # First POST without force: should return 200 (already exists)
+    response1 = client.post(f"/api/videos/{video_id}/scorebug", headers=alice)
+    assert response1.status_code == 200
+    assert "already exists" in response1.json()["detail"].lower()
+    assert len(call_count) == 0, "Should not call generate when scorebug exists without force"
+    
+    # Second POST with force=true: should regenerate
+    response2 = client.post(f"/api/videos/{video_id}/scorebug?force=true", headers=alice)
+    assert response2.status_code == 202
+    assert len(call_count) == 1, "Should call generate when force=true"
+    
+    # Check that new file was written
+    assert scorebug_path.read_bytes() == FAKE_MP4 + b"NEW"
+    
+    # Third POST with different target: should regenerate even without force
+    response3 = client.post(f"/api/videos/{video_id}/scorebug?target_track_id=99", headers=alice)
+    assert response3.status_code == 202
+    assert len(call_count) == 2, "Should call generate when target differs"
+    assert call_count[1]['target_track_id'] == 99
