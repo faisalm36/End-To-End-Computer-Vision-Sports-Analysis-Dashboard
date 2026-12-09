@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import cv2
+import numpy as np
 
 
 class TestScorebugMain(unittest.TestCase):
@@ -100,6 +102,55 @@ class TestScorebugMain(unittest.TestCase):
             # 10 second clip, max ~100m
             self.assertLess(metadata['final_distance_m'], 150,
                            "Distance should be plausible for 10s clip")
+            
+            # Max speed should be plausible (under 32 km/h for normal play)
+            self.assertLess(metadata['max_speed_kmh'], 32,
+                           "Max speed should be plausible (< 32 km/h)")
+            
+            # Verify scorebug is drawn on ALL frames (even when target absent)
+            cap = cv2.VideoCapture(output_path)
+            cap_source = cv2.VideoCapture(str(test_video))
+            
+            frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            self.assertEqual(frame_count, metadata['total_frames'],
+                           "Output frame count should match metadata")
+            
+            # Sample frames to check scorebug presence
+            # Check first frame (before target likely appears)
+            # Check middle frame (target likely visible)
+            # Check last frame (target may be absent)
+            test_frames = [0, frame_count // 2, frame_count - 1]
+            
+            scorebug_present_count = 0
+            for frame_idx in test_frames:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+                ret, frame = cap.read()
+                self.assertTrue(ret, f"Could not read frame {frame_idx}")
+                
+                cap_source.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+                ret_src, frame_src = cap_source.read()
+                self.assertTrue(ret_src, f"Could not read source frame {frame_idx}")
+                
+                # Scorebug is in bottom-left, check that region differs from source
+                # Bottom-left 300x150 region
+                h, w = frame.shape[:2]
+                scorebug_region = frame[h-150:h, 0:300]
+                source_region = frame_src[h-150:h, 0:300]
+                
+                # Compute difference
+                diff = cv2.absdiff(scorebug_region, source_region)
+                mean_diff = np.mean(diff)
+                
+                # Scorebug should cause visible difference (mean diff > 10)
+                if mean_diff > 10:
+                    scorebug_present_count += 1
+            
+            # Scorebug should be present on all sampled frames
+            self.assertEqual(scorebug_present_count, len(test_frames),
+                           f"Scorebug should be present on all frames, found on {scorebug_present_count}/{len(test_frames)}")
+            
+            cap.release()
+            cap_source.release()
         
         finally:
             # Cleanup

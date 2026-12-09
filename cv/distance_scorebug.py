@@ -22,7 +22,9 @@ class DistanceAccumulator:
         pitch_length_m: float = 105.0,
         pitch_width_m: float = 68.0,
         use_bbox_scaling: bool = False,
-        typical_player_height_m: float = 1.75
+        typical_player_height_m: float = 1.75,
+        speed_window_seconds: float = 0.5,
+        speed_ema_alpha: float = 0.3
     ):
         """Initialize distance accumulator.
         
@@ -32,6 +34,8 @@ class DistanceAccumulator:
             smoothing_window: Number of frames to smooth positions (reduce jitter)
             pitch_length_m: Pitch length in meters
             pitch_width_m: Pitch width in meters
+            speed_window_seconds: Time window for speed calculation (seconds)
+            speed_ema_alpha: EMA alpha for speed smoothing (0-1, higher = more responsive)
         """
         self.fps = fps
         self.max_speed_ms = max_speed_ms
@@ -40,6 +44,8 @@ class DistanceAccumulator:
         self.pitch_width_m = pitch_width_m
         self.use_bbox_scaling = use_bbox_scaling
         self.typical_player_height_m = typical_player_height_m
+        self.speed_window_seconds = speed_window_seconds
+        self.speed_ema_alpha = speed_ema_alpha
         
         # Per-player state: track_id -> {positions, distances, cumulative_distance, last_valid_pos}
         self.player_state: Dict[int, Dict] = {}
@@ -66,6 +72,8 @@ class DistanceAccumulator:
         """
         # Initialize state for new track
         if track_id not in self.player_state:
+            # Keep longer history for windowed speed calculation
+            speed_window_frames = max(int(self.speed_window_seconds * self.fps), 10)
             self.player_state[track_id] = {
                 'positions': deque(maxlen=self.smoothing_window),
                 'timestamps': deque(maxlen=self.smoothing_window),
@@ -73,7 +81,11 @@ class DistanceAccumulator:
                 'cumulative_distance': 0.0,
                 'last_valid_pos': None,
                 'last_valid_time': None,
-                'max_speed': 0.0
+                'max_speed': 0.0,
+                # For speed calculation
+                'speed_history_positions': deque(maxlen=speed_window_frames),
+                'speed_history_timestamps': deque(maxlen=speed_window_frames),
+                'ema_speed': None
             }
         
         state = self.player_state[track_id]
@@ -144,6 +156,10 @@ class DistanceAccumulator:
         state['last_valid_pos'] = curr_smooth
         state['last_valid_time'] = timestamp
         
+        # Add to speed history (for windowed speed calculation)
+        state['speed_history_positions'].append(curr_smooth)
+        state['speed_history_timestamps'].append(timestamp)
+        
         return state['cumulative_distance']
     
     def get_distance(self, track_id: int) -> float:
@@ -173,7 +189,7 @@ class DistanceAccumulator:
         return self.player_state[track_id].get('max_speed', 0.0)
     
     def get_speed(self, track_id: int) -> Optional[float]:
-        """Get current speed estimate for a player.
+        """Get current speed estimate for a player using windowed calculation with EMA smoothing.
         
         Args:
             track_id: Player track ID
@@ -185,29 +201,41 @@ class DistanceAccumulator:
             return None
         
         state = self.player_state[track_id]
-        if len(state['positions']) < 2:
+        
+        # Need enough history for windowed calculation
+        speed_positions = state['speed_history_positions']
+        speed_timestamps = state['speed_history_timestamps']
+        
+        if len(speed_positions) < 2:
             return None
         
-        # Speed from last two smoothed positions
-        positions_array = np.array(state['positions'])
-        if len(positions_array) >= self.smoothing_window:
-            smoothed = uniform_filter1d(positions_array, size=self.smoothing_window, axis=0, mode='nearest')
-            curr_smooth = smoothed[-1]
-            prev_smooth = smoothed[-2]
-        else:
-            curr_smooth = positions_array[-1]
-            prev_smooth = positions_array[-2]
+        # Compute speed over the window (distance from first to last position in window)
+        first_pos = np.array(speed_positions[0])
+        last_pos = np.array(speed_positions[-1])
         
-        dx = curr_smooth[0] - prev_smooth[0]
-        dy = curr_smooth[1] - prev_smooth[1]
+        dx = last_pos[0] - first_pos[0]
+        dy = last_pos[1] - first_pos[1]
         distance_m = np.sqrt(dx**2 + dy**2)
         
-        dt = state['timestamps'][-1] - state['timestamps'][-2]
+        dt = speed_timestamps[-1] - speed_timestamps[0]
         if dt <= 0:
-            return None
+            return state.get('ema_speed')
         
-        speed_ms = distance_m / dt
-        return speed_ms if speed_ms <= self.max_speed_ms else None
+        # Compute instantaneous speed over window
+        window_speed_ms = distance_m / dt
+        
+        # Apply EMA smoothing
+        if state['ema_speed'] is None:
+            state['ema_speed'] = window_speed_ms
+        else:
+            state['ema_speed'] = (self.speed_ema_alpha * window_speed_ms + 
+                                  (1 - self.speed_ema_alpha) * state['ema_speed'])
+        
+        # Update max speed from EMA (plausible max, not spikes)
+        if state['ema_speed'] <= self.max_speed_ms:
+            state['max_speed'] = max(state['max_speed'], state['ema_speed'])
+        
+        return state['ema_speed']
 
 
 class ScorebugRenderer:
@@ -275,9 +303,12 @@ class ScorebugRenderer:
             player_label,
             distance_text
         ]
+        # Always show speed line (or '-- km/h' if not available)
         if speed_ms is not None:
             speed_kmh = speed_ms * 3.6
             lines.append(f"{speed_kmh:.1f} km/h")
+        else:
+            lines.append("-- km/h")
         
         # Measure text
         font = cv2.FONT_HERSHEY_SIMPLEX

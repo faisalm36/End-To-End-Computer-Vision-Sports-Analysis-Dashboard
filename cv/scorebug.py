@@ -430,7 +430,7 @@ def main():
                 # Store distance for this frame
                 target_distance_per_frame.append(cumulative_distance)
                 
-                # Draw target marker (yellow ellipse + arrow)
+                # Draw target marker (yellow ellipse + arrow) ONLY when visible
                 foot_x, foot_y = target_det['foot']
                 foot_x, foot_y = int(foot_x), int(foot_y)
                 
@@ -451,21 +451,39 @@ def main():
                     [foot_x + arrow_width, arrow_tip_y - arrow_height]  # right
                 ], dtype=np.int32)
                 cv2.fillPoly(frame, [triangle_pts], (0, 255, 255))
-                
-                # Render scorebug
-                player_label = get_player_label(current_id, flat_detections)
+            else:
+                # Target not visible, hold distance and show '-- km/h' for speed
+                if target_distance_per_frame:
+                    cumulative_distance = target_distance_per_frame[-1]
+                    target_distance_per_frame.append(cumulative_distance)
+                else:
+                    cumulative_distance = 0.0
+                    target_distance_per_frame.append(0.0)
+                speed_ms = None  # Will show '-- km/h'
+            
+            # Render scorebug ALWAYS (even when target not visible)
+            player_label = get_player_label(current_id, flat_detections)
+            frame = renderer.render(
+                frame=frame,
+                player_label=player_label,
+                distance_m=cumulative_distance,
+                speed_ms=speed_ms
+            )
+        else:
+            # Before target first appears, show 0.0 distance
+            cumulative_distance = 0.0
+            target_distance_per_frame.append(0.0)
+            speed_ms = None
+            
+            # Render scorebug even before target appears
+            if target_track_id is not None:
+                player_label = get_player_label(target_track_id, flat_detections)
                 frame = renderer.render(
                     frame=frame,
                     player_label=player_label,
                     distance_m=cumulative_distance,
                     speed_ms=speed_ms
                 )
-        else:
-            # Target not in frame, hold distance
-            if target_distance_per_frame:
-                target_distance_per_frame.append(target_distance_per_frame[-1])
-            else:
-                target_distance_per_frame.append(0.0)
         
         writer.write(frame)
         pbar.update(1)
