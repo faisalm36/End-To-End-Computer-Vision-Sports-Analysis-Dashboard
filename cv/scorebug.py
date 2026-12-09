@@ -174,17 +174,23 @@ def main():
         estimated=not has_calibration
     )
     
-    # Try H.264 encoding (browser-compatible), fall back to mp4v
+    # Try H.264 encoding (browser-compatible), fall back to mp4v then transcode
+    used_h264 = False
+    temp_output = None
+    
     try:
         fourcc = cv2.VideoWriter_fourcc(*'avc1')  # H.264
         writer = cv2.VideoWriter(str(output_path), fourcc, fps, (width, height))
         if not writer.isOpened():
             raise RuntimeError("avc1 codec not available")
         print("Using H.264 (avc1) encoding")
+        used_h264 = True
     except:
-        print("H.264 not available, falling back to mp4v")
+        print("H.264 not available in OpenCV, using mp4v (will transcode to H.264 if ffmpeg available)")
         fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-        writer = cv2.VideoWriter(str(output_path), fourcc, fps, (width, height))
+        temp_output = output_path.with_suffix('.temp.mp4')
+        writer = cv2.VideoWriter(str(temp_output), fourcc, fps, (width, height))
+        used_h264 = False
     
     if not writer.isOpened():
         print(f"Error: Cannot open output video writer", file=sys.stderr)
@@ -412,6 +418,46 @@ def main():
     pbar.close()
     cap.release()
     writer.release()
+    
+    # Transcode to H.264 if we used mp4v
+    if not used_h264 and temp_output and temp_output.exists():
+        print("\nTranscoding to H.264 for browser compatibility...")
+        try:
+            import subprocess
+            import shutil
+            
+            # Try to find ffmpeg
+            ffmpeg_path = shutil.which('ffmpeg')
+            if not ffmpeg_path:
+                # Try imageio-ffmpeg
+                try:
+                    import imageio_ffmpeg
+                    ffmpeg_path = imageio_ffmpeg.get_ffmpeg_exe()
+                except ImportError:
+                    ffmpeg_path = None
+            
+            if ffmpeg_path:
+                result = subprocess.run([
+                    ffmpeg_path, '-y', '-i', str(temp_output),
+                    '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+                    '-preset', 'medium', '-crf', '23',
+                    '-movflags', '+faststart',
+                    str(output_path)
+                ], capture_output=True, text=True, timeout=600)
+                
+                if result.returncode == 0:
+                    temp_output.unlink()
+                    print("✓ Transcoded to H.264")
+                else:
+                    print(f"Warning: Transcoding failed, keeping mp4v version: {result.stderr[:200]}")
+                    temp_output.rename(output_path)
+            else:
+                print("Warning: ffmpeg not found, keeping mp4v version (may not play in all browsers)")
+                temp_output.rename(output_path)
+        except Exception as e:
+            print(f"Warning: Transcoding error: {e}, keeping mp4v version")
+            if temp_output.exists():
+                temp_output.rename(output_path)
     
     # Print final stats
     final_distance = accumulator.get_distance(target_track_id)

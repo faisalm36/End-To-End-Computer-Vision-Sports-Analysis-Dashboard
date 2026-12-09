@@ -575,22 +575,26 @@ def generate_scorebug(
     )
 
 
-@router.get("/{video_id}/scorebug")
+@router.head("/{video_id}/scorebug", include_in_schema=False)
+@router.get("/{video_id}/scorebug", response_class=Response,
+            responses={200: {"content": {"video/mp4": {}}}, 206: {"description": "Partial content (Range)"},
+                       401: {"description": "No/invalid/expired auth"}, 404: {"description": "Video not found"},
+                       416: {"description": "Range not satisfiable"}})
 def get_scorebug_video(
     video_id: int,
-    token: str = Query(..., description="Media token"),
-    request: Request = None,
+    request: Request,
+    token: Optional[str] = Query(None, description="Access or media token"),
+    bearer: Optional[str] = Depends(oauth2_optional),
     db: Session = Depends(get_db)
 ):
-    """Stream the distance scorebug video."""
-    # Verify token and get user
-    user = media_user(token, f"scorebug:{video_id}")
-    if user is None:
-        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    """Stream the distance scorebug video. Auth: Bearer access token, or ?token= (access or media token).
+    Full HTTP Range support (206/416, Accept-Ranges, ETag, If-Range) and HEAD."""
+    # Auth: same pattern as video_source endpoint
+    user_id = media_user(db, bearer, token, f"scorebug:{video_id}")
     
     # Get video
     v = db.scalar(
-        select(MatchVideo).where(MatchVideo.video_id == video_id, MatchVideo.user_id == user.user_id)
+        select(MatchVideo).where(MatchVideo.video_id == video_id, MatchVideo.user_id == user_id)
     )
     if v is None:
         raise HTTPException(status_code=404, detail="Video not found")
@@ -602,8 +606,8 @@ def get_scorebug_video(
     if not scorebug_path.exists():
         raise HTTPException(status_code=404, detail="Scorebug video not found. Generate it first with POST /api/videos/{video_id}/scorebug")
     
-    # Stream with range support
-    return ranged_file_response(scorebug_path, request, "video/mp4")
+    # Stream with range support (same as video_source)
+    return ranged_file_response(request, scorebug_path, "video/mp4")
 
 
 @router.get("/{video_id}/scorebug/metadata")
