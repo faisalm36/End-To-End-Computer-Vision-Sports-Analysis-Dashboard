@@ -148,8 +148,8 @@ class DistanceAccumulator:
             if speed_ms > self.max_speed_ms:
                 # Reject this segment, don't accumulate
                 return state['cumulative_distance']
-            # Track maximum speed
-            state['max_speed'] = max(state['max_speed'], speed_ms)
+            # NOTE: Don't track max_speed here from raw per-frame speed
+            # Max speed is tracked in get_speed() from windowed+EMA speed
         
         # Accumulate distance
         state['cumulative_distance'] += distance_m

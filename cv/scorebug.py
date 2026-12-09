@@ -378,6 +378,7 @@ def main():
     
     # Track cumulative distance for target (monotonic, starts at 0.0)
     target_distance_per_frame = []  # Store distance for each frame for verification
+    last_distance = 0.0  # Running distance that never decreases
     
     pbar = tqdm(total=total_frames, desc="Rendering")
     for frame_idx in range(total_frames):
@@ -424,6 +425,9 @@ def main():
                         timestamp=timestamp
                     )
                 
+                # Update last distance
+                last_distance = cumulative_distance
+                
                 # Get current speed
                 speed_ms = accumulator.get_speed(track_id=0)
                 
@@ -452,38 +456,27 @@ def main():
                 ], dtype=np.int32)
                 cv2.fillPoly(frame, [triangle_pts], (0, 255, 255))
             else:
-                # Target not visible, hold distance and show '-- km/h' for speed
-                if target_distance_per_frame:
-                    cumulative_distance = target_distance_per_frame[-1]
-                    target_distance_per_frame.append(cumulative_distance)
-                else:
-                    cumulative_distance = 0.0
-                    target_distance_per_frame.append(0.0)
-                speed_ms = None  # Will show '-- km/h'
-            
-            # Render scorebug ALWAYS (even when target not visible)
-            player_label = get_player_label(current_id, flat_detections)
-            frame = renderer.render(
-                frame=frame,
-                player_label=player_label,
-                distance_m=cumulative_distance,
-                speed_ms=speed_ms
-            )
+                # Target ID in map but not found in detections
+                # Hold distance from last known
+                cumulative_distance = last_distance
+                target_distance_per_frame.append(cumulative_distance)
+                speed_ms = None
         else:
-            # Before target first appears, show 0.0 distance
-            cumulative_distance = 0.0
-            target_distance_per_frame.append(0.0)
+            # Target not in this frame (before first appearance or temporarily absent)
+            # Hold distance from last known position
+            cumulative_distance = last_distance
+            target_distance_per_frame.append(cumulative_distance)
             speed_ms = None
-            
-            # Render scorebug even before target appears
-            if target_track_id is not None:
-                player_label = get_player_label(target_track_id, flat_detections)
-                frame = renderer.render(
-                    frame=frame,
-                    player_label=player_label,
-                    distance_m=cumulative_distance,
-                    speed_ms=speed_ms
-                )
+        
+        # Render scorebug ALWAYS with ORIGINAL target ID (not current_id)
+        # Use target_track_id for consistent label (e.g. 'Player 20' even when re-acquired as 23, 48)
+        player_label = get_player_label(target_track_id, flat_detections)
+        frame = renderer.render(
+            frame=frame,
+            player_label=player_label,
+            distance_m=cumulative_distance,
+            speed_ms=speed_ms
+        )
         
         writer.write(frame)
         pbar.update(1)

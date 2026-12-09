@@ -399,6 +399,8 @@ class TestSinglePlayerRequirements(unittest.TestCase):
             y = 30.0
             timestamp = i / 30.0
             self.accumulator.add_position(track_id, x, y, timestamp)
+            # Call get_speed to update max_speed (now tracked from windowed+EMA speed)
+            self.accumulator.get_speed(track_id)
         
         # Fast movement
         for i in range(10, 20):
@@ -406,11 +408,13 @@ class TestSinglePlayerRequirements(unittest.TestCase):
             y = 30.0
             timestamp = i / 30.0
             self.accumulator.add_position(track_id, x, y, timestamp)
+            # Call get_speed to update max_speed
+            self.accumulator.get_speed(track_id)
         
         max_speed = self.accumulator.get_max_speed(track_id)
         
-        # Max speed should be close to 9 m/s (smoothing may affect it)
-        self.assertGreater(max_speed, 5.0, "Max speed should be tracked")
+        # Max speed should be close to 9 m/s (windowed+EMA smoothing may lower it)
+        self.assertGreater(max_speed, 3.0, "Max speed should be tracked")
         self.assertLess(max_speed, 12.0, "Max speed should be plausible")
     
     def test_speed_in_kmh(self):
@@ -484,6 +488,75 @@ class TestScorebugFormatCompatibility(unittest.TestCase):
         # Should still find the player
         result = select_target_player(detections)
         self.assertEqual(result, 5, "Missing 'class' key should be treated as player")
+
+
+class TestMonotonicDistance(unittest.TestCase):
+    """Test that distance is monotonic even when target disappears mid-clip."""
+    
+    def test_distance_monotonic_with_gaps(self):
+        """Test that distance never decreases when target temporarily disappears."""
+        accumulator = DistanceAccumulator(
+            fps=30.0,
+            max_speed_ms=11.0,
+            smoothing_window=3,
+            pitch_length_m=105.0,
+            pitch_width_m=68.0
+        )
+        
+        track_id = 1
+        
+        # Simulate Pass 3 logic with target disappearing mid-clip
+        distances = []
+        last_distance = 0.0
+        
+        # Total 100 frames
+        # Target visible: frames 0-30
+        # Target absent: frames 31-60
+        # Target visible: frames 61-100
+        
+        for frame_idx in range(100):
+            if 0 <= frame_idx <= 30:
+                # Target visible, moving
+                x = frame_idx * 0.1  # 0.1 m per frame
+                y = 50.0
+                timestamp = frame_idx / 30.0
+                cumulative_distance = accumulator.add_position(track_id, x, y, timestamp)
+                last_distance = cumulative_distance
+                distances.append(cumulative_distance)
+            elif 31 <= frame_idx <= 60:
+                # Target absent, hold distance
+                cumulative_distance = last_distance
+                distances.append(cumulative_distance)
+            else:
+                # Target visible again, moving
+                # Continue from where we left off
+                x = 30 * 0.1 + (frame_idx - 61) * 0.1
+                y = 50.0
+                timestamp = frame_idx / 30.0
+                cumulative_distance = accumulator.add_position(track_id, x, y, timestamp)
+                last_distance = cumulative_distance
+                distances.append(cumulative_distance)
+        
+        # Check monotonic: each distance >= previous
+        for i in range(1, len(distances)):
+            self.assertGreaterEqual(distances[i], distances[i-1],
+                                   f"Distance decreased at frame {i}: {distances[i]} < {distances[i-1]}")
+        
+        # Check that distance grew during visible periods and held during gaps
+        # Initial period (0-30): should grow
+        self.assertGreater(distances[30], distances[0], "Distance should grow while visible")
+        
+        # Gap period (31-60): should stay constant
+        for i in range(31, 61):
+            self.assertEqual(distances[i], distances[30], 
+                           f"Distance should hold constant during gap at frame {i}")
+        
+        # Final period (61-99): should grow again
+        self.assertGreater(distances[99], distances[60], "Distance should grow when target reappears")
+        
+        # Final distance should be > initial visible period distance
+        self.assertGreater(distances[99], distances[30], 
+                          "Final distance should be greater than distance when target first disappeared")
 
 
 if __name__ == '__main__':
