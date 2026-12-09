@@ -267,11 +267,19 @@ class ScorebugRenderer:
         self.scale_factor = scale_factor
         self.estimated = estimated
         
-        # Base sizes (scaled by video resolution)
-        self.base_font_scale = 0.6 * scale_factor
-        self.base_thickness = 2 if scale_factor >= 1.5 else 1
-        self.base_padding = int(10 * scale_factor)
-        self.base_margin = int(20 * scale_factor)
+        # Scorebug should be 22-25% of frame width for readability on broadcast footage
+        target_scorebug_width_ratio = 0.23  # 23% of frame width
+        base_width = 1920  # Reference width where scale_factor=1.0 gives good results
+        
+        # Scale relative to frame width to maintain proportion
+        width_scale = video_width / base_width
+        self.effective_scale = scale_factor * width_scale
+        
+        # Font scale for large readable text (bold)
+        self.base_font_scale = 1.2 * self.effective_scale
+        self.base_thickness = max(2, int(3 * self.effective_scale))
+        self.base_padding = int(20 * self.effective_scale)
+        self.base_margin = int(30 * self.effective_scale)
         
     def render(
         self,

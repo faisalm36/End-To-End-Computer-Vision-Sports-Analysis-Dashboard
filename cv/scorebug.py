@@ -435,19 +435,27 @@ def main():
                 target_distance_per_frame.append(cumulative_distance)
                 
                 # Draw target marker (yellow ellipse + arrow) ONLY when visible
+                # Scale marker from bbox size for visibility on broadcast footage
                 foot_x, foot_y = target_det['foot']
+                bbox = target_det['bbox']
+                bbox_width = bbox[2] - bbox[0]
+                bbox_height = bbox[3] - bbox[1]
+                
                 foot_x, foot_y = int(foot_x), int(foot_y)
                 
-                # Ellipse at feet
-                ellipse_radius_x = int(15 * scale_factor)
-                ellipse_radius_y = int(8 * scale_factor)
+                # Ring at feet: 1.2x bbox width with thick lines
+                ellipse_radius_x = int(bbox_width * 0.6)
+                ellipse_radius_y = int(bbox_width * 0.3)
+                ring_thickness = max(3, int(bbox_height * 0.08))
                 cv2.ellipse(frame, (foot_x, foot_y), (ellipse_radius_x, ellipse_radius_y),
-                           0, 0, 360, (0, 255, 255), 3)  # Cyan/yellow
+                           0, 0, 360, (0, 255, 255), ring_thickness)
                 
-                # Downward arrow above player
-                arrow_tip_y = foot_y - int(40 * scale_factor)
-                arrow_height = int(20 * scale_factor)
-                arrow_width = int(15 * scale_factor)
+                # Downward arrow above player: 0.6x bbox height above head
+                bbox_top = bbox[1]
+                arrow_tip_y = bbox_top - int(bbox_height * 0.6)
+                arrow_height = int(bbox_height * 0.4)
+                arrow_width = int(bbox_width * 0.4)
+                arrow_thickness = max(3, int(bbox_height * 0.08))
                 
                 triangle_pts = np.array([
                     [foot_x, arrow_tip_y],  # tip
@@ -455,6 +463,8 @@ def main():
                     [foot_x + arrow_width, arrow_tip_y - arrow_height]  # right
                 ], dtype=np.int32)
                 cv2.fillPoly(frame, [triangle_pts], (0, 255, 255))
+                # Outline for visibility
+                cv2.polylines(frame, [triangle_pts], True, (0, 200, 200), arrow_thickness)
             else:
                 # Target ID in map but not found in detections
                 # Hold distance from last known
