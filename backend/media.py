@@ -19,13 +19,24 @@ CHUNK = 256 * 1024
 
 
 def media_user(db: Session, bearer: Optional[str], token: Optional[str], scope: str) -> int:
-    """user_id from a Bearer access token, else from a media token with exactly this scope; 401 otherwise."""
+    """user_id from a Bearer access token, else from ?token= (access or media token with exactly this scope); 401 otherwise.
+    
+    Accepts:
+    1. Bearer token in Authorization header (access token)
+    2. Query parameter token= with an access token (for <video> src that can't send headers)
+    3. Query parameter token= with a scoped media token (legacy, specific scope only)
+    """
     user_id = None
     if bearer:
         u = user_from_bearer(bearer, db)
         user_id = u.user_id if u else None
     if user_id is None and token:
+        # Try as media token first (scope-specific)
         user_id = media_token_user(token, scope)
+        if user_id is None:
+            # Try as access token (from frontend using regular JWT)
+            u = user_from_bearer(token, db)
+            user_id = u.user_id if u else None
     if user_id is None:
         raise HTTPException(status_code=401, detail="Not authenticated", headers={"WWW-Authenticate": "Bearer"})
     return user_id
