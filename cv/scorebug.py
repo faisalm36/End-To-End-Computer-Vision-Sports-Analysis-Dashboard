@@ -17,7 +17,6 @@ from .config import Config
 from .distance_scorebug import DistanceAccumulator, ScorebugRenderer, select_target_player, get_player_label
 from .calibration import HomographyTransformEnhanced
 from .tracking import EnhancedTracker
-from .target_tracking import TargetTracker, TargetSpec
 
 
 def main():
@@ -130,11 +129,11 @@ def main():
             homography = HomographyTransformEnhanced(
                 image_points=config.image_points,
                 pitch_points=config.pitch_points,
-                pitch_length_m=config.pitch_length_m,
-                pitch_width_m=config.pitch_width_m
+                pitch_length_m=config.PITCH_LENGTH_M,
+                pitch_width_m=config.PITCH_WIDTH_M
             )
             has_calibration = True
-            print(f"✓ Loaded calibration: {config.calibration_path}")
+            print(f"✓ Loaded calibration: {args.calibration}")
         except Exception as e:
             print(f"Warning: Calibration failed: {e}")
             print("Will use normalized image space (marked as estimated)")
@@ -151,8 +150,8 @@ def main():
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    pitch_length = config.pitch_length_m
-    pitch_width = config.pitch_width_m
+    pitch_length = config.PITCH_LENGTH_M
+    pitch_width = config.PITCH_WIDTH_M
     
     print(f"Video: {width}x{height} @ {fps:.1f} fps, {total_frames} frames")
     
@@ -173,11 +172,11 @@ def main():
         if not ret:
             break
         
-        # Track detections
-        detections = tracker.track(frame)
+        # Detect and track
+        persons, ball = tracker.detect_and_track(frame, frame_idx, imgsz=1280)
         frame_dets = []
         
-        for det in detections:
+        for det in persons:
             x1, y1, x2, y2 = det['bbox']
             track_id = det['track_id']
             confidence = det.get('confidence', 0.0)
@@ -209,39 +208,33 @@ def main():
     
     # Select target player
     print("\nSelecting target player...")
+    
+    # Flatten detections for select_target_player
+    flat_detections = []
+    for frame_dets in all_detections:
+        flat_detections.extend(frame_dets)
+    
     if args.track_id is not None:
         target_track_id = args.track_id
-        target_spec = TargetSpec(target_frame=0)  # Will be resolved to track_id
         print(f"Target: Track ID {target_track_id}")
     elif args.player is not None:
         # Need jersey number detection (not implemented here, use track_id instead)
         print(f"Warning: Jersey number selection requires jersey detection")
         print(f"Falling back to longest-tracked player")
-        target_track_id, _ = select_target_player(
-            all_detections=all_detections,
+        target_track_id = select_target_player(
+            detections=flat_detections,
             target_jersey=None,
             target_track_id=None
         )
-        target_spec = TargetSpec(target_frame=0)
         print(f"Target: Track ID {target_track_id} (longest-tracked)")
     else:
         # Longest-tracked player
-        target_track_id, _ = select_target_player(
-            all_detections=all_detections,
+        target_track_id = select_target_player(
+            detections=flat_detections,
             target_jersey=None,
             target_track_id=None
         )
-        target_spec = TargetSpec(target_frame=0)
         print(f"Target: Track ID {target_track_id} (longest-tracked)")
-    
-    # Initialize target tracker for ID re-association
-    print("Initializing target tracker...")
-    target_tracker = TargetTracker(
-        max_speed_ms=12.0,
-        fps=fps,
-        appearance_threshold=0.7,
-        occlusion_max_frames=int(fps * 2)  # 2 seconds max occlusion
-    )
     
     # Pass 2: Track target player through ID switches, accumulate distance
     print("\nPass 2: Target tracking & distance accumulation...")
