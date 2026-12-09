@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""CLI for rendering distance scorebug on videos."""
+"""CLI for rendering distance scorebug on videos.
+
+Single-player focus: tracks one target player through ID switches and occlusions.
+Distance starts at 0.0 on first frame, accumulates continuously to final total.
+"""
 
 import argparse
 import sys
@@ -13,12 +17,12 @@ from .config import Config
 from .distance_scorebug import DistanceAccumulator, ScorebugRenderer, select_target_player, get_player_label
 from .calibration import HomographyTransformEnhanced
 from .tracking import EnhancedTracker
-from .team_classifier_enhanced import TeamClassifierEnhanced
+from .target_tracking import TargetTracker, TargetSpec
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Render live distance scorebug on soccer video"
+        description="Render live distance scorebug on soccer video (single-player focus)"
     )
     
     parser.add_argument(
@@ -72,17 +76,18 @@ def main():
     )
     
     parser.add_argument(
-        '--show-speed',
-        action='store_true',
-        help='Show current speed in scorebug'
-    )
-    
-    parser.add_argument(
         '--position',
         type=str,
         default='bottom-left',
         choices=['bottom-left', 'bottom-right', 'top-left', 'top-right'],
         help='Scorebug position'
+    )
+    
+    parser.add_argument(
+        '--metadata-out',
+        type=str,
+        default=None,
+        help='Output path for metadata JSON (player, final distance, max speed)'
     )
     
     args = parser.parse_args()
@@ -98,40 +103,43 @@ def main():
     
     # Load config
     print("Initializing pipeline...")
-    config = Config(calibration_path=args.calibration, use_default_if_missing=True)
     
-    # Initialize homography (optional)
-    homography = None
-    calibration_source = "none"
+    # Auto-detect device
+    device = args.device
+    if device == 'auto':
+        try:
+            import torch
+            if torch.cuda.is_available():
+                device = 'cuda'
+            elif torch.backends.mps.is_available():
+                device = 'mps'
+            else:
+                device = 'cpu'
+        except ImportError:
+            device = 'cpu'
+    
+    print(f"Using device: {device}")
+    
+    # Load calibration (optional)
+    config = Config(calibration_path=args.calibration, use_default_if_missing=True)
     has_calibration = False
+    homography = None
     
     if config.image_points and config.pitch_points:
         try:
             homography = HomographyTransformEnhanced(
                 image_points=config.image_points,
                 pitch_points=config.pitch_points,
-                pitch_width_m=config.PITCH_WIDTH_M,
-                pitch_length_m=config.PITCH_LENGTH_M
+                pitch_length_m=config.pitch_length_m,
+                pitch_width_m=config.pitch_width_m
             )
-            calibration_source = config.calibration_source or "default"
             has_calibration = True
-            print(f"Using calibration: {calibration_source}")
+            print(f"✓ Loaded calibration: {config.calibration_path}")
         except Exception as e:
-            print(f"Warning: Failed to initialize calibration: {e}", file=sys.stderr)
-            print("Continuing without calibration - distances will be estimated from image space", file=sys.stderr)
+            print(f"Warning: Calibration failed: {e}")
+            print("Will use normalized image space (marked as estimated)")
     else:
-        print("Warning: No calibration available - distances will be estimated from image space", file=sys.stderr)
-    
-    # Initialize tracker (for detection only, no ball tracking needed)
-    print("Initializing tracker...")
-    tracker = EnhancedTracker(
-        model_path=args.model,
-        person_conf=config.PERSON_CONF_THRESHOLD,
-        ball_conf=config.BALL_CONF_THRESHOLD,
-        iou_threshold=config.IOU_THRESHOLD,
-        device=args.device,
-        tracker='botsort'
-    )
+        print("No calibration provided, using normalized image space (marked as estimated)")
     
     # Open video
     cap = cv2.VideoCapture(str(video_path))
@@ -139,23 +147,106 @@ def main():
         print(f"Error: Cannot open video: {video_path}", file=sys.stderr)
         sys.exit(1)
     
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    fps = cap.get(cv2.CAP_PROP_FPS)
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    pitch_length = config.pitch_length_m
+    pitch_width = config.pitch_width_m
     
-    print(f"Video: {total_frames} frames @ {fps} FPS, {width}x{height}")
+    print(f"Video: {width}x{height} @ {fps:.1f} fps, {total_frames} frames")
     
-    # Initialize distance accumulator
-    # If no calibration, use normalized image dimensions as pseudo-pitch
-    if has_calibration:
-        pitch_length = config.PITCH_LENGTH_M
-        pitch_width = config.PITCH_WIDTH_M
+    # Initialize tracking
+    print("Running detection and tracking...")
+    tracker = EnhancedTracker(
+        model_path=args.model,
+        person_conf=0.3,
+        device=device
+    )
+    
+    # Pass 1: Detect and track all players, collect detections
+    all_detections = []  # frame_idx -> list of detections
+    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+    
+    for frame_idx in tqdm(range(total_frames), desc="Pass 1: Detection & tracking"):
+        ret, frame = cap.read()
+        if not ret:
+            break
+        
+        # Track detections
+        detections = tracker.track(frame)
+        frame_dets = []
+        
+        for det in detections:
+            x1, y1, x2, y2 = det['bbox']
+            track_id = det['track_id']
+            confidence = det.get('confidence', 0.0)
+            
+            # Foot position (bottom-center of bbox)
+            foot_x = (x1 + x2) / 2
+            foot_y = y2
+            
+            # Map to pitch coordinates
+            if has_calibration:
+                pitch_x, pitch_y = homography.transform_point(foot_x, foot_y)
+            else:
+                # Normalized image space (0-105m x 0-68m)
+                pitch_x = (foot_x / width) * pitch_length
+                pitch_y = (foot_y / height) * pitch_width
+            
+            frame_dets.append({
+                'track_id': track_id,
+                'bbox': [x1, y1, x2, y2],
+                'foot': (foot_x, foot_y),
+                'pitch': (pitch_x, pitch_y),
+                'confidence': confidence,
+                'frame_idx': frame_idx
+            })
+        
+        all_detections.append(frame_dets)
+    
+    cap.release()
+    
+    # Select target player
+    print("\nSelecting target player...")
+    if args.track_id is not None:
+        target_track_id = args.track_id
+        target_spec = TargetSpec(target_frame=0)  # Will be resolved to track_id
+        print(f"Target: Track ID {target_track_id}")
+    elif args.player is not None:
+        # Need jersey number detection (not implemented here, use track_id instead)
+        print(f"Warning: Jersey number selection requires jersey detection")
+        print(f"Falling back to longest-tracked player")
+        target_track_id, _ = select_target_player(
+            all_detections=all_detections,
+            target_jersey=None,
+            target_track_id=None
+        )
+        target_spec = TargetSpec(target_frame=0)
+        print(f"Target: Track ID {target_track_id} (longest-tracked)")
     else:
-        # Use image dimensions normalized to ~100m equivalent for estimation
-        pitch_length = 100.0
-        pitch_width = 100.0 * (height / width) if width > 0 else 68.0
+        # Longest-tracked player
+        target_track_id, _ = select_target_player(
+            all_detections=all_detections,
+            target_jersey=None,
+            target_track_id=None
+        )
+        target_spec = TargetSpec(target_frame=0)
+        print(f"Target: Track ID {target_track_id} (longest-tracked)")
     
+    # Initialize target tracker for ID re-association
+    print("Initializing target tracker...")
+    target_tracker = TargetTracker(
+        max_speed_ms=12.0,
+        fps=fps,
+        appearance_threshold=0.7,
+        occlusion_max_frames=int(fps * 2)  # 2 seconds max occlusion
+    )
+    
+    # Pass 2: Track target player through ID switches, accumulate distance
+    print("\nPass 2: Target tracking & distance accumulation...")
+    
+    # Initialize distance accumulator (single player)
     accumulator = DistanceAccumulator(
         fps=fps,
         max_speed_ms=11.0,
@@ -164,8 +255,59 @@ def main():
         pitch_width_m=pitch_width
     )
     
-    # Initialize scorebug renderer
-    scale_factor = max(1.0, height / 1080.0)  # Scale for resolution
+    # Track target through video
+    target_track_map = {}  # frame_idx -> current_track_id for target
+    current_target_id = target_track_id
+    target_last_seen = None
+    
+    # Simple re-association: if target disappears, look for closest player in next frames
+    for frame_idx in range(len(all_detections)):
+        frame_dets = all_detections[frame_idx]
+        
+        # Check if current target is present
+        target_det = None
+        for det in frame_dets:
+            if det['track_id'] == current_target_id:
+                target_det = det
+                break
+        
+        if target_det:
+            # Target found with current ID
+            target_track_map[frame_idx] = current_target_id
+            target_last_seen = (frame_idx, target_det['pitch'])
+        elif target_last_seen:
+            # Target missing - try to re-acquire
+            # Look for closest player within motion gate
+            last_frame, last_pos = target_last_seen
+            dt = (frame_idx - last_frame) / fps
+            max_dist = 12.0 * dt * 1.5  # max_speed * dt * multiplier
+            
+            best_match = None
+            best_dist = float('inf')
+            
+            for det in frame_dets:
+                px, py = det['pitch']
+                dx = px - last_pos[0]
+                dy = py - last_pos[1]
+                dist = np.sqrt(dx**2 + dy**2)
+                
+                if dist < max_dist and dist < best_dist:
+                    best_match = det
+                    best_dist = dist
+            
+            if best_match:
+                # Re-acquired with new ID
+                current_target_id = best_match['track_id']
+                target_track_map[frame_idx] = current_target_id
+                target_last_seen = (frame_idx, best_match['pitch'])
+                print(f"Frame {frame_idx}: Re-acquired target (ID {target_track_id} -> {current_target_id})")
+            # else: target still lost, don't add to map
+    
+    # Pass 3: Accumulate distance and render
+    print("\nPass 3: Rendering scorebug video...")
+    
+    # Initialize renderer
+    scale_factor = max(1.0, height / 1080.0)
     renderer = ScorebugRenderer(
         video_width=width,
         video_height=height,
@@ -196,223 +338,86 @@ def main():
         print(f"Error: Cannot open output video writer", file=sys.stderr)
         sys.exit(1)
     
-    # First pass: collect all detections to select target player
-    print("Pass 1: Detecting and tracking players...")
-    detections = []
-    frame_idx = 0
-    
-    pbar = tqdm(total=total_frames, desc="Detecting")
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
-        
-        timestamp = frame_idx / fps
-        
-        # Detect and track
-        persons, _ = tracker.detect_and_track(frame, frame_idx, imgsz=config.DEFAULT_IMGSZ)
-        
-        for person in persons:
-            track_id = person['track_id']
-            bbox = person['bbox']
-            
-            # Transform to pitch coordinates (foot position) or use normalized image space
-            if homography:
-                pitch_coords = homography.transform_foot_position(bbox)
-            else:
-                # Fallback: use normalized image coordinates
-                foot_x = (bbox[0] + bbox[2]) / 2.0 / width
-                foot_y = bbox[3] / height
-                pitch_coords = (foot_x * pitch_length, foot_y * pitch_width)
-            
-            if pitch_coords:
-                detection = {
-                    'frame': frame_idx,
-                    'timestamp': timestamp,
-                    'track_id': track_id,
-                    'class': 'player',
-                    'bbox': bbox,
-                    'pitch_x': pitch_coords[0],
-                    'pitch_y': pitch_coords[1]
-                }
-                detections.append(detection)
-        
-        frame_idx += 1
-        pbar.update(1)
-    
-    pbar.close()
-    cap.release()
-    
-    if not detections:
-        print("Error: No players detected in video", file=sys.stderr)
-        sys.exit(1)
-    
-    # Select target player
-    target_track_id = select_target_player(
-        detections,
-        target_track_id=args.track_id,
-        target_jersey=args.player,
-        homography=homography
-    )
-    
-    if target_track_id is None:
-        print("Error: Could not select target player", file=sys.stderr)
-        if args.player:
-            print(f"No player found with jersey number {args.player}", file=sys.stderr)
-        sys.exit(1)
-    
-    player_label = get_player_label(target_track_id, detections)
-    print(f"Target player: {player_label} (track_id={target_track_id})")
-    
-    # Classify teams if we have enough data
-    print("Pass 2: Classifying teams...")
-    team_classifier = TeamClassifierEnhanced(
-        n_teams=2,
-        early_frames_count=min(300, total_frames),
-        kit_colours=None,
-        use_siglip=False
-    )
-    
-    # Collect team colors from early frames
-    cap = cv2.VideoCapture(str(video_path))
-    for frame_idx in range(min(300, total_frames)):
-        ret, frame = cap.read()
-        if not ret:
-            break
-        
-        frame_dets = [d for d in detections if d['frame'] == frame_idx]
-        for det in frame_dets:
-            team_classifier.add_observation(det['track_id'], frame, det['bbox'])
-    
-    cap.release()
-    
-    # Fit team classifier
-    if len(team_classifier.track_colors) > 0:
-        team_classifier.fit_teams()
-        if team_classifier.fitted:
-            team_classifier.assign_teams()
-    
-    # Third pass: render with full annotations
-    print("Pass 3: Rendering with annotations and scorebug...")
+    # Re-open video for rendering
     cap = cv2.VideoCapture(str(video_path))
     
-    frame_idx = 0
+    # Track cumulative distance for target (monotonic, starts at 0.0)
+    target_distance_per_frame = []  # Store distance for each frame for verification
+    
     pbar = tqdm(total=total_frames, desc="Rendering")
-    
-    # Group detections by frame
-    detections_by_frame = {}
-    for d in detections:
-        f = d['frame']
-        if f not in detections_by_frame:
-            detections_by_frame[f] = []
-        detections_by_frame[f].append(d)
-    
-    # Trail for target player
-    trail_positions = []
-    
-    while True:
+    for frame_idx in range(total_frames):
         ret, frame = cap.read()
         if not ret:
             break
         
-        timestamp = frame_idx / fps
-        
-        # Get detections for this frame
-        frame_detections = detections_by_frame.get(frame_idx, [])
-        target_detection = None
-        
-        # Update distance accumulator and draw player markers
-        for det in frame_detections:
-            track_id = det['track_id']
-            bbox = det['bbox']
+        # Check if target is in this frame
+        if frame_idx in target_track_map:
+            current_id = target_track_map[frame_idx]
+            frame_dets = all_detections[frame_idx]
             
-            # Get team color
-            team = team_classifier.get_team(track_id) if team_classifier.fitted else None
+            # Find target detection
+            target_det = None
+            for det in frame_dets:
+                if det['track_id'] == current_id:
+                    target_det = det
+                    break
             
-            # Determine color based on team
-            if team == 0:
-                color = (0, 0, 255)  # Red for team A
-            elif team == 1:
-                color = (255, 0, 0)  # Blue for team B
-            else:
-                color = (200, 200, 200)  # Gray for unknown
-            
-            # Draw ellipse at player feet
-            foot_x = int((bbox[0] + bbox[2]) / 2)
-            foot_y = int(bbox[3])
-            
-            # Ellipse size based on bbox width
-            radius_x = int((bbox[2] - bbox[0]) / 2)
-            radius_y = int(radius_x * 0.3)
-            
-            if track_id == target_track_id:
-                # Target player: draw highlighted marker
-                target_detection = det
+            if target_det:
+                # Accumulate distance
+                pitch_x, pitch_y = target_det['pitch']
+                timestamp = frame_idx / fps
                 
-                # Draw large yellow ellipse
-                cv2.ellipse(frame, (foot_x, foot_y), (radius_x + 10, radius_y + 5), 
-                           0, 0, 360, (0, 255, 255), 3)
+                cumulative_distance = accumulator.add_position(
+                    track_id=0,  # Use single ID for accumulator
+                    pitch_x=pitch_x,
+                    pitch_y=pitch_y,
+                    timestamp=timestamp
+                )
                 
-                # Draw arrow/triangle above player
-                arrow_tip_x = int((bbox[0] + bbox[2]) / 2)
-                arrow_tip_y = int(bbox[1] - 20)
-                arrow_base_y = int(bbox[1] - 5)
-                arrow_width = 15
+                # Get current speed
+                speed_ms = accumulator.get_speed(track_id=0)
+                
+                # Store distance for this frame
+                target_distance_per_frame.append(cumulative_distance)
+                
+                # Draw target marker (yellow ellipse + arrow)
+                foot_x, foot_y = target_det['foot']
+                foot_x, foot_y = int(foot_x), int(foot_y)
+                
+                # Ellipse at feet
+                ellipse_radius_x = int(15 * scale_factor)
+                ellipse_radius_y = int(8 * scale_factor)
+                cv2.ellipse(frame, (foot_x, foot_y), (ellipse_radius_x, ellipse_radius_y),
+                           0, 0, 360, (0, 255, 255), 3)  # Cyan/yellow
+                
+                # Downward arrow above player
+                arrow_tip_y = foot_y - int(40 * scale_factor)
+                arrow_height = int(20 * scale_factor)
+                arrow_width = int(15 * scale_factor)
                 
                 triangle_pts = np.array([
-                    [arrow_tip_x, arrow_tip_y],
-                    [arrow_tip_x - arrow_width, arrow_base_y],
-                    [arrow_tip_x + arrow_width, arrow_base_y]
-                ], np.int32)
-                
+                    [foot_x, arrow_tip_y],  # tip
+                    [foot_x - arrow_width, arrow_tip_y - arrow_height],  # left
+                    [foot_x + arrow_width, arrow_tip_y - arrow_height]  # right
+                ], dtype=np.int32)
                 cv2.fillPoly(frame, [triangle_pts], (0, 255, 255))
-                cv2.polylines(frame, [triangle_pts], True, (0, 200, 200), 2)
                 
-                # Update trail
-                trail_positions.append((foot_x, foot_y))
-                if len(trail_positions) > 15:
-                    trail_positions.pop(0)
-            else:
-                # Other players: draw team-colored ellipse
-                cv2.ellipse(frame, (foot_x, foot_y), (radius_x, radius_y), 
-                           0, 0, 360, color, 2)
-        
-        # Draw fading trail for target
-        if len(trail_positions) > 1:
-            for i in range(len(trail_positions) - 1):
-                alpha = (i + 1) / len(trail_positions)
-                trail_color = (0, int(255 * alpha), int(255 * alpha))
-                thickness = max(1, int(3 * alpha))
-                cv2.line(frame, trail_positions[i], trail_positions[i + 1], 
-                        trail_color, thickness)
-        
-        # Update distance accumulator
-        if target_detection:
-            distance_m = accumulator.add_position(
-                target_track_id,
-                target_detection['pitch_x'],
-                target_detection['pitch_y'],
-                timestamp
-            )
+                # Render scorebug
+                player_label = get_player_label(target_det, jersey_map={})
+                frame = renderer.render(
+                    frame=frame,
+                    player_label=player_label,
+                    distance_m=cumulative_distance,
+                    speed_ms=speed_ms
+                )
         else:
-            # Player not visible, hold distance
-            distance_m = accumulator.get_distance(target_track_id)
-        
-        # Get speed if requested
-        speed_ms = None
-        if args.show_speed and target_detection:
-            speed_ms = accumulator.get_speed(target_track_id)
-        
-        # Render distance scorebug
-        frame = renderer.render(
-            frame,
-            player_label,
-            distance_m,
-            speed_ms
-        )
+            # Target not in frame, hold distance
+            if target_distance_per_frame:
+                target_distance_per_frame.append(target_distance_per_frame[-1])
+            else:
+                target_distance_per_frame.append(0.0)
         
         writer.write(frame)
-        frame_idx += 1
         pbar.update(1)
     
     pbar.close()
@@ -460,28 +465,44 @@ def main():
                 temp_output.rename(output_path)
     
     # Print final stats
-    final_distance = accumulator.get_distance(target_track_id)
+    final_distance = accumulator.get_distance(track_id=0)
+    max_speed = accumulator.get_max_speed(track_id=0)
+    max_speed_kmh = max_speed * 3.6
+    
     print(f"\n✓ Scorebug video saved: {output_path}")
-    print(f"Final distance: {final_distance / 1000.0:.2f} km")
+    print(f"Target player: Track ID {target_track_id}")
+    print(f"Final distance: {final_distance:.1f} m ({final_distance / 1000.0:.2f} km)")
+    print(f"Max speed: {max_speed_kmh:.1f} km/h")
+    
+    # Verify distance is monotonic
+    if target_distance_per_frame:
+        is_monotonic = all(target_distance_per_frame[i] <= target_distance_per_frame[i+1]
+                          for i in range(len(target_distance_per_frame)-1))
+        starts_at_zero = abs(target_distance_per_frame[0]) < 0.001
+        last_matches_final = abs(target_distance_per_frame[-1] - final_distance) < 0.001
+        
+        print(f"\nVerification:")
+        print(f"  Distance starts at 0.0: {starts_at_zero} (actual: {target_distance_per_frame[0]:.3f} m)")
+        print(f"  Distance is monotonic: {is_monotonic}")
+        print(f"  Last frame == final: {last_matches_final} (last: {target_distance_per_frame[-1]:.1f} m, final: {final_distance:.1f} m)")
     
     # Save metadata
-    meta_path = output_path.with_suffix('.json')
-    metadata = {
-        'video_path': str(video_path),
-        'output_path': str(output_path),
-        'target_player': player_label,
-        'target_track_id': target_track_id,
-        'final_distance_m': round(final_distance, 1),
-        'final_distance_km': round(final_distance / 1000.0, 2),
-        'fps': fps,
-        'total_frames': total_frames,
-        'calibration': calibration_source,
-        'has_calibration': has_calibration,
-        'estimated': not has_calibration
-    }
-    with open(meta_path, 'w') as f:
-        json.dump(metadata, f, indent=2)
-    print(f"Metadata saved: {meta_path}")
+    if args.metadata_out:
+        metadata = {
+            'target_track_id': target_track_id,
+            'final_distance_m': final_distance,
+            'final_distance_km': final_distance / 1000.0,
+            'max_speed_ms': max_speed,
+            'max_speed_kmh': max_speed_kmh,
+            'estimated': not has_calibration,
+            'frames_tracked': len([f for f in range(total_frames) if f in target_track_map]),
+            'total_frames': total_frames
+        }
+        
+        with open(args.metadata_out, 'w') as f:
+            json.dump(metadata, f, indent=2)
+        
+        print(f"✓ Metadata saved: {args.metadata_out}")
 
 
 if __name__ == '__main__':

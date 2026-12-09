@@ -50,6 +50,7 @@ def generate_scorebug_video(
     
     # Output path
     scorebug_video = output_dir / "scorebug.mp4"
+    metadata_path = output_dir / "scorebug_metadata.json"
     
     # Build command using same approach as main pipeline
     from pipeline import repo_root
@@ -64,7 +65,7 @@ def generate_scorebug_video(
         "-m", "cv.scorebug",
         "--video", str(src_video),
         "--out", str(scorebug_video),
-        "--show-speed",
+        "--metadata-out", str(metadata_path),
         "--position", "bottom-left"
     ]
     

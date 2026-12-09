@@ -1,4 +1,8 @@
-"""Distance scorebug: render live distance covered overlays on video frames."""
+"""Distance scorebug: render live distance covered overlays on video frames.
+
+Single-player focus: tracks one target player through ID switches, occlusions.
+Distance starts at 0.0 on first frame, accumulates continuously to final total.
+"""
 
 import cv2
 import numpy as np
@@ -61,7 +65,8 @@ class DistanceAccumulator:
                 'timestamps': deque(maxlen=self.smoothing_window),
                 'cumulative_distance': 0.0,
                 'last_valid_pos': None,
-                'last_valid_time': None
+                'last_valid_time': None,
+                'max_speed': 0.0
             }
         
         state = self.player_state[track_id]
@@ -105,6 +110,8 @@ class DistanceAccumulator:
             if speed_ms > self.max_speed_ms:
                 # Reject this segment, don't accumulate
                 return state['cumulative_distance']
+            # Track maximum speed
+            state['max_speed'] = max(state['max_speed'], speed_ms)
         
         # Accumulate distance
         state['cumulative_distance'] += distance_m
@@ -125,6 +132,19 @@ class DistanceAccumulator:
         if track_id not in self.player_state:
             return 0.0
         return self.player_state[track_id]['cumulative_distance']
+    
+    def get_max_speed(self, track_id: int) -> float:
+        """Get maximum speed recorded for a player.
+        
+        Args:
+            track_id: Player track ID
+        
+        Returns:
+            Maximum speed in m/s
+        """
+        if track_id not in self.player_state:
+            return 0.0
+        return self.player_state[track_id].get('max_speed', 0.0)
     
     def get_speed(self, track_id: int) -> Optional[float]:
         """Get current speed estimate for a player.

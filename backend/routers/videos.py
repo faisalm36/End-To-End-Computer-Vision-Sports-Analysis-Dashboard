@@ -616,11 +616,14 @@ def get_scorebug_metadata(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user)
 ):
-    """Get metadata for the scorebug video (target player, distance, etc.)."""
+    """Get metadata for the scorebug video (target player, distance, max speed, etc.)."""
     v = _get_user_video(db, user, video_id)
     
     output_dir = Path(settings.CV_OUTPUT_DIR) / f"video_{video_id}"
-    meta_path = output_dir / "scorebug.json"
+    # Try new metadata filename first, fall back to old
+    meta_path = output_dir / "scorebug_metadata.json"
+    if not meta_path.exists():
+        meta_path = output_dir / "scorebug.json"
     
     if not meta_path.exists():
         raise HTTPException(status_code=404, detail="Scorebug metadata not found")

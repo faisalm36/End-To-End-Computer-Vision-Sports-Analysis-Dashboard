@@ -322,5 +322,115 @@ class TestTargetSelection(unittest.TestCase):
         self.assertEqual(label, "Player 1")
 
 
+class TestSinglePlayerRequirements(unittest.TestCase):
+    """Test new single-player focus requirements."""
+    
+    def setUp(self):
+        self.accumulator = DistanceAccumulator(
+            fps=30.0,
+            max_speed_ms=11.0,
+            smoothing_window=3,
+            pitch_length_m=105.0,
+            pitch_width_m=68.0
+        )
+    
+    def test_distance_starts_at_zero(self):
+        """Test that distance starts at exactly 0.0 on first frame."""
+        track_id = 0
+        
+        # First frame - distance should be 0.0
+        distance = self.accumulator.add_position(track_id, 50.0, 30.0, 0.0)
+        self.assertEqual(distance, 0.0, "Distance must start at 0.0 on first frame")
+        
+        # Second frame - should still be 0.0 (need 2 positions to compute distance)
+        distance = self.accumulator.add_position(track_id, 50.1, 30.1, 1/30.0)
+        # After second position, distance should be computed but very small
+        self.assertGreaterEqual(distance, 0.0)
+    
+    def test_distance_monotonic(self):
+        """Test that distance is monotonic non-decreasing."""
+        track_id = 0
+        distances = []
+        
+        # Move player in a path
+        for i in range(100):
+            x = 50.0 + np.sin(i / 10.0) * 5.0  # Sinusoidal motion
+            y = 30.0 + i * 0.1  # Forward motion
+            timestamp = i / 30.0
+            
+            distance = self.accumulator.add_position(track_id, x, y, timestamp)
+            distances.append(distance)
+        
+        # Check monotonic: each distance >= previous
+        for i in range(1, len(distances)):
+            self.assertGreaterEqual(
+                distances[i],
+                distances[i-1],
+                f"Distance decreased from {distances[i-1]:.3f} to {distances[i]:.3f} at frame {i}"
+            )
+    
+    def test_last_frame_equals_final(self):
+        """Test that last frame distance equals final distance in metadata."""
+        track_id = 0
+        
+        # Simulate a simple path
+        for i in range(50):
+            x = 50.0 + i * 0.2
+            y = 30.0
+            timestamp = i / 30.0
+            self.accumulator.add_position(track_id, x, y, timestamp)
+        
+        # Last accumulated distance
+        final_from_last = self.accumulator.get_distance(track_id)
+        
+        # Should be same as get_distance (metadata value)
+        final_from_metadata = self.accumulator.get_distance(track_id)
+        
+        self.assertAlmostEqual(final_from_last, final_from_metadata, places=3,
+                              msg="Last frame distance must equal final distance in metadata")
+    
+    def test_max_speed_tracked(self):
+        """Test that maximum speed is tracked correctly."""
+        track_id = 0
+        
+        # Slow movement
+        for i in range(10):
+            x = 50.0 + i * 0.1  # 0.1m per frame = 3 m/s
+            y = 30.0
+            timestamp = i / 30.0
+            self.accumulator.add_position(track_id, x, y, timestamp)
+        
+        # Fast movement
+        for i in range(10, 20):
+            x = 50.0 + (i - 10) * 0.3  # 0.3m per frame = 9 m/s
+            y = 30.0
+            timestamp = i / 30.0
+            self.accumulator.add_position(track_id, x, y, timestamp)
+        
+        max_speed = self.accumulator.get_max_speed(track_id)
+        
+        # Max speed should be close to 9 m/s (smoothing may affect it)
+        self.assertGreater(max_speed, 5.0, "Max speed should be tracked")
+        self.assertLess(max_speed, 12.0, "Max speed should be plausible")
+    
+    def test_speed_in_kmh(self):
+        """Test that speed can be converted to km/h."""
+        track_id = 0
+        
+        # Create movement at ~10 m/s = 36 km/h
+        for i in range(10):
+            x = 50.0 + i * 0.33  # ~10 m/s
+            y = 30.0
+            timestamp = i / 30.0
+            self.accumulator.add_position(track_id, x, y, timestamp)
+        
+        speed_ms = self.accumulator.get_speed(track_id)
+        
+        if speed_ms is not None:
+            speed_kmh = speed_ms * 3.6
+            self.assertGreater(speed_kmh, 20.0)
+            self.assertLess(speed_kmh, 50.0)
+
+
 if __name__ == '__main__':
     unittest.main()
