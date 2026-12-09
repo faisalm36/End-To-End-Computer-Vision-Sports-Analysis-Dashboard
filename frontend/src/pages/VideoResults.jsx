@@ -105,6 +105,12 @@ function ScorebugSection({ videoId, stats }) {
   const handleGenerate = async (regenerate = false) => {
     setGenerating(true);
     setError(null);
+    
+    // Clear existing scorebug while regenerating
+    if (regenerate) {
+      setScorebugUrl(null);
+      setScorebugMeta(null);
+    }
 
     try {
       // Extract jersey number if player selected
@@ -114,9 +120,10 @@ function ScorebugSection({ videoId, stats }) {
         targetJersey = player?.jersey;
       }
 
-      // Generate scorebug
+      // Generate scorebug with force=true if regenerating
       const response = await generateScorebug(videoId, { 
-        target_jersey: targetJersey 
+        target_jersey: targetJersey,
+        force: regenerate
       });
 
       // Check if it succeeded (202 or 200)
@@ -144,7 +151,8 @@ function ScorebugSection({ videoId, stats }) {
           .then((meta) => {
             clearInterval(pollInterval);
             setScorebugMeta(meta);
-            const url = getScorebugVideoUrl(videoId);
+            // Pass metadata for cache busting
+            const url = getScorebugVideoUrl(videoId, meta);
             setScorebugUrl(url);
             setGenerating(false);
           })
@@ -266,10 +274,7 @@ function ScorebugSection({ videoId, stats }) {
           <h2 className="text-title text-fg">Distance Scorebug</h2>
           <button
             type="button"
-            onClick={() => {
-              setScorebugUrl(null);
-              setScorebugMeta(null);
-            }}
+            onClick={() => handleGenerate(true)}
             className={`${btn.secondary} text-sm`}
           >
             Regenerate

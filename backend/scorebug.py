@@ -16,7 +16,9 @@ def generate_scorebug_video(
     video: MatchVideo,
     output_dir: Path,
     target_jersey: Optional[int] = None,
-    target_track_id: Optional[int] = None
+    target_track_id: Optional[int] = None,
+    output_path: Optional[Path] = None,
+    metadata_path: Optional[Path] = None
 ) -> tuple[Optional[Path], Optional[str]]:
     """Generate distance scorebug video for a processed match video.
     
@@ -25,6 +27,8 @@ def generate_scorebug_video(
         output_dir: Directory containing pipeline outputs (tracking_detections.json, etc.)
         target_jersey: Optional jersey number to track
         target_track_id: Optional track ID to track
+        output_path: Optional custom output path (for atomic replace during regenerate)
+        metadata_path: Optional custom metadata path (for atomic replace during regenerate)
     
     Returns:
         (Path to generated scorebug video or None, error message or None)
@@ -48,9 +52,9 @@ def generate_scorebug_video(
     meta = json.loads(video.pipeline_meta) if video.pipeline_meta else {}
     calibration_path = meta.get("calibration")
     
-    # Output path
-    scorebug_video = output_dir / "scorebug.mp4"
-    metadata_path = output_dir / "scorebug_metadata.json"
+    # Output paths (use provided or default)
+    scorebug_video = output_path if output_path else (output_dir / "scorebug.mp4")
+    final_metadata_path = metadata_path if metadata_path else (output_dir / "scorebug_metadata.json")
     
     # Build command using same approach as main pipeline
     from pipeline import repo_root
@@ -65,7 +69,7 @@ def generate_scorebug_video(
         "-m", "cv.scorebug",
         "--video", str(src_video),
         "--out", str(scorebug_video),
-        "--metadata-out", str(metadata_path),
+        "--metadata-out", str(final_metadata_path),
         "--position", "bottom-left"
     ]
     
