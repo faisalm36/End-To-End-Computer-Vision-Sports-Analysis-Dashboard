@@ -167,6 +167,11 @@ def main():
     all_detections = []  # frame_idx -> list of detections
     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
     
+    # Track calibration rejection rate
+    calibration_rejected_count = 0
+    calibration_total_points = 0
+    use_estimated = not has_calibration  # Start with estimated if no calibration
+    
     for frame_idx in tqdm(range(total_frames), desc="Pass 1: Detection & tracking"):
         ret, frame = cap.read()
         if not ret:
@@ -186,12 +191,19 @@ def main():
             foot_y = y2
             
             # Map to pitch coordinates
-            if has_calibration:
-                pitch_x, pitch_y = homography.transform_point(foot_x, foot_y)
-            else:
-                # Normalized image space (0-105m x 0-68m)
+            pitch_coords = None
+            if has_calibration and not use_estimated:
+                pitch_coords = homography.transform_point(foot_x, foot_y)
+                calibration_total_points += 1
+                if pitch_coords is None:
+                    calibration_rejected_count += 1
+            
+            if pitch_coords is None:
+                # Fallback to normalized image space (0-105m x 0-68m)
                 pitch_x = (foot_x / width) * pitch_length
                 pitch_y = (foot_y / height) * pitch_width
+            else:
+                pitch_x, pitch_y = pitch_coords
             
             frame_dets.append({
                 'track_id': track_id,
@@ -205,6 +217,23 @@ def main():
         all_detections.append(frame_dets)
     
     cap.release()
+    
+    # Check calibration rejection rate and auto-fallback if needed
+    if has_calibration and calibration_total_points > 0:
+        rejection_rate = calibration_rejected_count / calibration_total_points
+        if rejection_rate > 0.5:  # More than 50% rejected
+            print(f"\nWarning: Calibration rejected {rejection_rate:.1%} of detections")
+            print("Falling back to estimated image-space coordinates (marked as 'est.')")
+            use_estimated = True
+            has_calibration = False  # Switch to estimated mode
+            
+            # Recompute all pitch coordinates with image-space fallback
+            for frame_dets in all_detections:
+                for det in frame_dets:
+                    foot_x, foot_y = det['foot']
+                    pitch_x = (foot_x / width) * pitch_length
+                    pitch_y = (foot_y / height) * pitch_width
+                    det['pitch'] = (pitch_x, pitch_y)
     
     # Select target player
     print("\nSelecting target player...")
@@ -306,7 +335,7 @@ def main():
         video_height=height,
         position=args.position,
         scale_factor=scale_factor,
-        estimated=not has_calibration
+        estimated=use_estimated
     )
     
     # Try H.264 encoding (browser-compatible), fall back to mp4v then transcode
@@ -487,7 +516,7 @@ def main():
             'final_distance_km': final_distance / 1000.0,
             'max_speed_ms': max_speed,
             'max_speed_kmh': max_speed_kmh,
-            'estimated': not has_calibration,
+            'estimated': use_estimated,
             'frames_tracked': len([f for f in range(total_frames) if f in target_track_map]),
             'total_frames': total_frames
         }

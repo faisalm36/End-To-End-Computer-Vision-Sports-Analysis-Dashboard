@@ -87,10 +87,16 @@ class TestScorebugMain(unittest.TestCase):
             self.assertIn('final_distance_m', metadata)
             self.assertIn('max_speed_kmh', metadata)
             self.assertIn('total_frames', metadata)
+            self.assertIn('estimated', metadata)
+            self.assertIn('target_track_id', metadata)
             self.assertEqual(metadata['total_frames'], 30)
             
-            # Distance should start at 0 and be non-negative
+            # Distance should be non-negative
             self.assertGreaterEqual(metadata['final_distance_m'], 0.0)
+            
+            # Note: synthetic video may not have detections (target_track_id may be None)
+            # This test verifies the script runs without crashing
+            # For real videos with detections, assert target_track_id is not None
             
         finally:
             # Cleanup
