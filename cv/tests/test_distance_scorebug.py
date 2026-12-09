@@ -559,5 +559,52 @@ class TestMonotonicDistance(unittest.TestCase):
                           "Final distance should be greater than distance when target first disappeared")
 
 
+class TestBboxScalingSpeed(unittest.TestCase):
+    """Test speed calculation in bbox scaling (estimated) mode."""
+    
+    def test_bbox_scaling_speed_in_metres(self):
+        """Test that speed is computed in m/s even in bbox scaling mode (not pixels/s)."""
+        # Bbox scaling mode: positions are in pixels, need bbox_height
+        accumulator = DistanceAccumulator(
+            fps=50.0,
+            max_speed_ms=11.0,
+            smoothing_window=3,
+            use_bbox_scaling=True,
+            typical_player_height_m=1.75
+        )
+        
+        track_id = 1
+        bbox_height = 200  # pixels
+        
+        # Player moving 20 pixels per frame at 50 fps
+        # metres_per_pixel = 1.75 / 200 = 0.00875
+        # 20 px/frame × 50 fps = 1000 px/s
+        # 1000 px/s × 0.00875 m/px = 8.75 m/s
+        
+        for i in range(60):  # Need ~30 frames for speed window
+            x = 100.0 + i * 20.0  # 20 pixels per frame
+            y = 300.0
+            timestamp = i / 50.0
+            
+            accumulator.add_position(track_id, x, y, timestamp, bbox_height=bbox_height)
+            speed_ms = accumulator.get_speed(track_id)
+        
+        # After enough frames, speed should be available
+        self.assertIsNotNone(speed_ms, "Speed should be available")
+        
+        # Speed should be in metres/s (not pixels/s)
+        # Window and EMA smoothing reduce instantaneous 8.75 m/s to ~5-7 m/s
+        self.assertGreater(speed_ms, 4.0, "Speed should be in m/s (not pixels/s)")
+        self.assertLess(speed_ms, 10.0, "Speed should be plausible (~8.75 m/s instantaneous)")
+        
+        # Max speed should be tracked
+        max_speed = accumulator.get_max_speed(track_id)
+        self.assertGreater(max_speed, 4.0, "Max speed should be tracked")
+        self.assertLess(max_speed, 11.0, "Max speed should be below cap")
+        
+        # Speed should not be garbage (not 1000+ from pixels/s)
+        self.assertLess(speed_ms, 100.0, "Speed should not be garbage (pixels/s would be ~1000)")
+
+
 if __name__ == '__main__':
     unittest.main()

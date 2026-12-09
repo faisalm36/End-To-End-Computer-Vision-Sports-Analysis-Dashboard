@@ -159,6 +159,86 @@ class TestScorebugMain(unittest.TestCase):
                     Path(path).unlink()
                 except:
                     pass
+    
+    def test_scorebug_max_speed_nonzero(self):
+        """Test that main() produces max_speed > 0 (not broken by mode-independent speed calc)."""
+        # Try to download OpenCV test video with people
+        test_video = Path('/tmp/vtest_10s.mp4')
+        
+        # Download if not exists
+        if not test_video.exists():
+            try:
+                import urllib.request
+                urllib.request.urlretrieve(
+                    'https://github.com/opencv/opencv/raw/4.x/samples/data/vtest.avi',
+                    '/tmp/vtest.avi'
+                )
+                # Trim to 10 seconds
+                subprocess.run([
+                    'ffmpeg', '-y', '-i', '/tmp/vtest.avi', '-t', '10',
+                    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(test_video)
+                ], capture_output=True, timeout=30)
+            except Exception as e:
+                self.skipTest(f"Could not download test video: {e}")
+        
+        if not test_video.exists():
+            self.skipTest("Test video not available")
+        
+        with tempfile.NamedTemporaryFile(suffix='.mp4', delete=False) as output_file:
+            output_path = output_file.name
+        
+        with tempfile.NamedTemporaryFile(suffix='.json', delete=False) as metadata_file:
+            metadata_path = metadata_file.name
+        
+        try:
+            # Run scorebug main()
+            # (May use default calibration or estimated, doesn't matter)
+            cmd = [
+                sys.executable,
+                '-m', 'cv.scorebug',
+                '--video', str(test_video),
+                '--out', output_path,
+                '--metadata-out', metadata_path,
+                '--device', 'cpu',
+                '--model', 'yolov8n.pt',
+                '--position', 'bottom-left'
+            ]
+            
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                cwd=str(Path(__file__).parent.parent.parent)
+            )
+            
+            # Should complete without error
+            self.assertEqual(result.returncode, 0,
+                           f"Scorebug main() failed: {result.stderr[:500]}")
+            
+            # Metadata should exist
+            self.assertTrue(Path(metadata_path).exists(), "Metadata not created")
+            
+            # Metadata should be valid JSON
+            with open(metadata_path) as f:
+                metadata = json.load(f)
+            
+            # Should have detections
+            self.assertIsNotNone(metadata.get('target_track_id'), "Should have target")
+            
+            # Max speed should be > 0 (not broken by mode-independent speed calc)
+            self.assertGreater(metadata['max_speed_kmh'], 0.0,
+                             "Max speed should be > 0 (not broken in bbox scaling mode)")
+            self.assertLess(metadata['max_speed_kmh'], 32.0,
+                           "Max speed should be plausible (< 32 km/h)")
+        
+        finally:
+            # Cleanup
+            for path in [output_path, metadata_path]:
+                try:
+                    Path(path).unlink()
+                except:
+                    pass
 
 
 if __name__ == '__main__':

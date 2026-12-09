@@ -82,8 +82,8 @@ class DistanceAccumulator:
                 'last_valid_pos': None,
                 'last_valid_time': None,
                 'max_speed': 0.0,
-                # For speed calculation
-                'speed_history_positions': deque(maxlen=speed_window_frames),
+                # For speed calculation (mode-independent: use cumulative distance in metres)
+                'speed_history_distances': deque(maxlen=speed_window_frames),
                 'speed_history_timestamps': deque(maxlen=speed_window_frames),
                 'ema_speed': None
             }
@@ -156,8 +156,8 @@ class DistanceAccumulator:
         state['last_valid_pos'] = curr_smooth
         state['last_valid_time'] = timestamp
         
-        # Add to speed history (for windowed speed calculation)
-        state['speed_history_positions'].append(curr_smooth)
+        # Add to speed history (mode-independent: cumulative distance in metres + timestamp)
+        state['speed_history_distances'].append(state['cumulative_distance'])
         state['speed_history_timestamps'].append(timestamp)
         
         return state['cumulative_distance']
@@ -191,6 +191,8 @@ class DistanceAccumulator:
     def get_speed(self, track_id: int) -> Optional[float]:
         """Get current speed estimate for a player using windowed calculation with EMA smoothing.
         
+        Mode-independent: uses cumulative distance in metres (not positions).
+        
         Args:
             track_id: Player track ID
         
@@ -203,26 +205,25 @@ class DistanceAccumulator:
         state = self.player_state[track_id]
         
         # Need enough history for windowed calculation
-        speed_positions = state['speed_history_positions']
+        speed_distances = state['speed_history_distances']
         speed_timestamps = state['speed_history_timestamps']
         
-        if len(speed_positions) < 2:
+        if len(speed_distances) < 2:
             return None
         
-        # Compute speed over the window (distance from first to last position in window)
-        first_pos = np.array(speed_positions[0])
-        last_pos = np.array(speed_positions[-1])
-        
-        dx = last_pos[0] - first_pos[0]
-        dy = last_pos[1] - first_pos[1]
-        distance_m = np.sqrt(dx**2 + dy**2)
-        
+        # Compute speed over the window (cumulative distance delta / time delta)
+        distance_delta_m = speed_distances[-1] - speed_distances[0]
         dt = speed_timestamps[-1] - speed_timestamps[0]
+        
         if dt <= 0:
             return state.get('ema_speed')
         
         # Compute instantaneous speed over window
-        window_speed_ms = distance_m / dt
+        window_speed_ms = distance_delta_m / dt
+        
+        # Cap at max_speed_ms (don't return garbage in estimated mode)
+        if window_speed_ms > self.max_speed_ms:
+            window_speed_ms = self.max_speed_ms
         
         # Apply EMA smoothing
         if state['ema_speed'] is None:
@@ -231,9 +232,11 @@ class DistanceAccumulator:
             state['ema_speed'] = (self.speed_ema_alpha * window_speed_ms + 
                                   (1 - self.speed_ema_alpha) * state['ema_speed'])
         
+        # Cap EMA at max_speed_ms
+        state['ema_speed'] = min(state['ema_speed'], self.max_speed_ms)
+        
         # Update max speed from EMA (plausible max, not spikes)
-        if state['ema_speed'] <= self.max_speed_ms:
-            state['max_speed'] = max(state['max_speed'], state['ema_speed'])
+        state['max_speed'] = max(state['max_speed'], state['ema_speed'])
         
         return state['ema_speed']
 
