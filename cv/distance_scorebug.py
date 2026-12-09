@@ -77,7 +77,7 @@ class DistanceAccumulator:
             self.player_state[track_id] = {
                 'positions': deque(maxlen=self.smoothing_window),
                 'timestamps': deque(maxlen=self.smoothing_window),
-                'bbox_heights': deque(maxlen=20) if self.use_bbox_scaling else None,  # Rolling window for median
+                'bbox_heights': deque() if self.use_bbox_scaling else None,  # Store ALL for stable median
                 'cumulative_distance': 0.0,
                 'last_valid_pos': None,
                 'last_valid_time': None,
@@ -85,7 +85,11 @@ class DistanceAccumulator:
                 # For speed calculation (mode-independent: use cumulative distance in metres)
                 'speed_history_distances': deque(maxlen=speed_window_frames),
                 'speed_history_timestamps': deque(maxlen=speed_window_frames),
-                'ema_speed': None
+                'ema_speed': None,
+                # For trajectory resampling (0.2s intervals)
+                'resample_positions': [],
+                'resample_timestamps': [],
+                'last_resample_time': None
             }
         
         state = self.player_state[track_id]
@@ -114,45 +118,51 @@ class DistanceAccumulator:
         if len(positions_array) >= self.smoothing_window:
             smoothed = uniform_filter1d(positions_array, size=self.smoothing_window, axis=0, mode='nearest')
             curr_smooth = smoothed[-1]
-            prev_smooth = smoothed[-2]
         else:
             # Not enough for full smoothing, use raw
             curr_smooth = positions_array[-1]
-            prev_smooth = positions_array[-2]
         
-        # Compute distance from previous smoothed position
-        dx = curr_smooth[0] - prev_smooth[0]
-        dy = curr_smooth[1] - prev_smooth[1]
-        distance_pixels = np.sqrt(dx**2 + dy**2)
+        # Trajectory resampling: accumulate distance from resampled positions (~0.2s intervals)
+        resample_interval = 0.2  # seconds
+        deadband_m = 0.05  # metres, ignore tiny steps
         
-        # Convert to meters
-        if self.use_bbox_scaling:
-            # Use median bbox height to get meters per pixel
-            if state['bbox_heights'] and len(state['bbox_heights']) > 0:
-                median_height = np.median(list(state['bbox_heights']))
-                meters_per_pixel = self.typical_player_height_m / max(median_height, 10.0)  # Avoid div by 0
-                distance_m = distance_pixels * meters_per_pixel
-            else:
-                # No bbox data yet, skip this frame
-                return state['cumulative_distance']
-        else:
-            # Already in meters
-            distance_m = distance_pixels
+        if state['last_resample_time'] is None or (timestamp - state['last_resample_time']) >= resample_interval:
+            # Resample position at this interval
+            state['resample_positions'].append(curr_smooth)
+            state['resample_timestamps'].append(timestamp)
+            state['last_resample_time'] = timestamp
+            
+            # Compute distance from last resampled position
+            if len(state['resample_positions']) >= 2:
+                prev_resample = state['resample_positions'][-2]
+                dx = curr_smooth[0] - prev_resample[0]
+                dy = curr_smooth[1] - prev_resample[1]
+                distance_pixels = np.sqrt(dx**2 + dy**2)
+                
+                # Convert to meters with stable full-track median scale
+                if self.use_bbox_scaling:
+                    if state['bbox_heights'] and len(state['bbox_heights']) > 0:
+                        # Use median of ALL bbox heights (stable scale)
+                        median_height = np.median(list(state['bbox_heights']))
+                        meters_per_pixel = self.typical_player_height_m / max(median_height, 10.0)
+                        distance_m = distance_pixels * meters_per_pixel
+                    else:
+                        return state['cumulative_distance']
+                else:
+                    distance_m = distance_pixels
+                
+                # Apply deadband: ignore tiny steps (jitter)
+                if distance_m >= deadband_m:
+                    # Time delta
+                    dt = state['resample_timestamps'][-1] - state['resample_timestamps'][-2]
+                    
+                    # Reject physically impossible jumps
+                    if dt > 0:
+                        speed_ms = distance_m / dt
+                        if speed_ms <= self.max_speed_ms:
+                            state['cumulative_distance'] += distance_m
         
-        # Time delta
-        dt = state['timestamps'][-1] - state['timestamps'][-2]
-        
-        # Reject physically impossible jumps (teleportation / detection error)
-        if dt > 0:
-            speed_ms = distance_m / dt
-            if speed_ms > self.max_speed_ms:
-                # Reject this segment, don't accumulate
-                return state['cumulative_distance']
-            # NOTE: Don't track max_speed here from raw per-frame speed
-            # Max speed is tracked in get_speed() from windowed+EMA speed
-        
-        # Accumulate distance
-        state['cumulative_distance'] += distance_m
+        # Update last valid position
         state['last_valid_pos'] = curr_smooth
         state['last_valid_time'] = timestamp
         
