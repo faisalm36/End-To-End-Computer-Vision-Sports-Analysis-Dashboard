@@ -172,13 +172,82 @@ def main():
     calibration_total_points = 0
     use_estimated = not has_calibration  # Start with estimated if no calibration
     
+    # Camera motion compensation (for estimated mode)
+    prev_gray = None
+    camera_transforms = []  # Accumulated camera transforms per frame
+    accumulated_transform = np.eye(3, dtype=np.float32)  # Identity initially
+    
     for frame_idx in tqdm(range(total_frames), desc="Pass 1: Detection & tracking"):
         ret, frame = cap.read()
         if not ret:
             break
         
-        # Detect and track
-        persons, ball = tracker.detect_and_track(frame, frame_idx, imgsz=1280)
+        # Estimate camera motion (for estimated mode, to stabilize reference frame)
+        frame_transform = np.eye(3, dtype=np.float32)
+        if use_estimated and prev_gray is not None:
+            # Downscale for speed
+            scale_factor_motion = 0.25
+            small_frame = cv2.resize(frame, None, fx=scale_factor_motion, fy=scale_factor_motion)
+            gray = cv2.cvtColor(small_frame, cv2.COLOR_BGR2GRAY)
+            
+            # Detect and track
+            persons, ball = tracker.detect_and_track(frame, frame_idx, imgsz=1280)
+            
+            # Create mask: exclude person bboxes from optical flow
+            mask = np.ones(gray.shape, dtype=np.uint8) * 255
+            for det in persons:
+                x1, y1, x2, y2 = det['bbox']
+                # Scale bbox to downscaled frame
+                x1_s = int(x1 * scale_factor_motion)
+                y1_s = int(y1 * scale_factor_motion)
+                x2_s = int(x2 * scale_factor_motion)
+                y2_s = int(y2 * scale_factor_motion)
+                cv2.rectangle(mask, (x1_s, y1_s), (x2_s, y2_s), 0, -1)
+            
+            # Find good features to track (background only)
+            prev_pts = cv2.goodFeaturesToTrack(prev_gray, maxCorners=200, qualityLevel=0.01, 
+                                              minDistance=10, mask=mask, blockSize=3)
+            
+            if prev_pts is not None and len(prev_pts) > 10:
+                # Track features with Lucas-Kanade
+                curr_pts, status, _ = cv2.calcOpticalFlowPyrLK(prev_gray, gray, prev_pts, None)
+                
+                # Filter good matches
+                good_prev = prev_pts[status == 1]
+                good_curr = curr_pts[status == 1]
+                
+                if len(good_prev) >= 4:
+                    # Estimate affine transform with RANSAC
+                    transform_2x3, inliers = cv2.estimateAffinePartial2D(
+                        good_prev, good_curr, method=cv2.RANSAC, ransacReprojThreshold=3.0
+                    )
+                    
+                    if transform_2x3 is not None:
+                        # Convert to 3x3 homogeneous
+                        frame_transform = np.vstack([transform_2x3, [0, 0, 1]]).astype(np.float32)
+                        # Scale back to full resolution
+                        frame_transform[0, 2] /= scale_factor_motion
+                        frame_transform[1, 2] /= scale_factor_motion
+            
+            prev_gray = gray
+        elif use_estimated:
+            # First frame in estimated mode
+            scale_factor_motion = 0.25
+            small_frame = cv2.resize(frame, None, fx=scale_factor_motion, fy=scale_factor_motion)
+            prev_gray = cv2.cvtColor(small_frame, cv2.COLOR_BGR2GRAY)
+            # Detect and track for first frame
+            persons, ball = tracker.detect_and_track(frame, frame_idx, imgsz=1280)
+        else:
+            # Calibrated mode: no camera compensation needed
+            persons, ball = tracker.detect_and_track(frame, frame_idx, imgsz=1280)
+        
+        # Accumulate transform
+        if use_estimated:
+            accumulated_transform = accumulated_transform @ frame_transform
+            camera_transforms.append(accumulated_transform.copy())
+        else:
+            camera_transforms.append(None)
+        
         frame_dets = []
         
         for det in persons:
@@ -190,6 +259,16 @@ def main():
             foot_x = (x1 + x2) / 2
             foot_y = y2
             
+            # Apply camera stabilization in estimated mode
+            stabilized_foot_x, stabilized_foot_y = foot_x, foot_y
+            if use_estimated and camera_transforms[frame_idx] is not None:
+                # Transform foot point to stabilized reference frame
+                transform_inv = np.linalg.inv(camera_transforms[frame_idx])
+                foot_homogeneous = np.array([foot_x, foot_y, 1.0])
+                stabilized_homogeneous = transform_inv @ foot_homogeneous
+                stabilized_foot_x = stabilized_homogeneous[0] / stabilized_homogeneous[2]
+                stabilized_foot_y = stabilized_homogeneous[1] / stabilized_homogeneous[2]
+            
             # Map to pitch coordinates
             pitch_coords = None
             if has_calibration and not use_estimated:
@@ -199,17 +278,19 @@ def main():
                     calibration_rejected_count += 1
             
             if pitch_coords is None:
-                # Fallback to normalized image space (0-105m x 0-68m)
-                pitch_x = (foot_x / width) * pitch_length
-                pitch_y = (foot_y / height) * pitch_width
+                # Fallback to normalized image space, using stabilized coords in estimated mode
+                use_x = stabilized_foot_x if use_estimated else foot_x
+                use_y = stabilized_foot_y if use_estimated else foot_y
+                pitch_x = (use_x / width) * pitch_length
+                pitch_y = (use_y / height) * pitch_width
             else:
                 pitch_x, pitch_y = pitch_coords
             
             frame_dets.append({
                 'track_id': track_id,
                 'bbox': [x1, y1, x2, y2],
-                'foot': (foot_x, foot_y),
-                'pitch': (pitch_x, pitch_y),
+                'foot': (foot_x, foot_y),  # Original for rendering
+                'pitch': (pitch_x, pitch_y),  # Stabilized for distance
                 'confidence': confidence,
                 'frame_idx': frame_idx,
                 'class': 'player'  # Mark as player for select_target_player

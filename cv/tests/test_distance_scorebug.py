@@ -606,5 +606,42 @@ class TestBboxScalingSpeed(unittest.TestCase):
         self.assertLess(speed_ms, 100.0, "Speed should not be garbage (pixels/s would be ~1000)")
 
 
+class TestCameraMotionCompensation(unittest.TestCase):
+    """Test camera motion compensation for panning footage."""
+    
+    def test_synthetic_pan_zero_distance(self):
+        """Synthetic pan: all points shift 10 px/frame, target stationary relative to background → ~0 m."""
+        # Note: This tests the accumulator in isolation. Full camera compensation
+        # happens in scorebug.py Pass 1 with optical flow.
+        # Here we simulate what should happen: positions are already stabilized.
+        
+        accumulator = DistanceAccumulator(
+            fps=30.0,
+            max_speed_ms=11.0,
+            smoothing_window=3,
+            use_bbox_scaling=True,
+            typical_player_height_m=1.75
+        )
+        
+        track_id = 1
+        bbox_height = 100  # pixels
+        
+        # Target is stationary in stabilized frame (camera pans but player doesn't move)
+        # In raw frame, player appears to move 10 px/frame due to pan
+        # But after stabilization, positions should be constant
+        
+        for i in range(60):
+            # Stabilized position: constant (player not moving relative to background)
+            x_stabilized = 500.0
+            y_stabilized = 300.0
+            timestamp = i / 30.0
+            
+            accumulator.add_position(track_id, x_stabilized, y_stabilized, timestamp, bbox_height=bbox_height)
+        
+        # Distance should be near zero (no actual movement)
+        distance = accumulator.get_distance(track_id)
+        self.assertLess(distance, 0.5, "Pan with stationary target should give ~0 m distance")
+
+
 if __name__ == '__main__':
     unittest.main()
