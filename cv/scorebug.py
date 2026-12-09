@@ -453,7 +453,7 @@ def main():
                 cv2.fillPoly(frame, [triangle_pts], (0, 255, 255))
                 
                 # Render scorebug
-                player_label = get_player_label(target_det, jersey_map={})
+                player_label = get_player_label(current_id, flat_detections)
                 frame = renderer.render(
                     frame=frame,
                     player_label=player_label,
