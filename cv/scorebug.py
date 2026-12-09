@@ -6,12 +6,14 @@ import sys
 import json
 from pathlib import Path
 import cv2
+import numpy as np
 from tqdm import tqdm
 
 from .config import Config
 from .distance_scorebug import DistanceAccumulator, ScorebugRenderer, select_target_player, get_player_label
 from .calibration import HomographyTransformEnhanced
 from .tracking import EnhancedTracker
+from .team_classifier_enhanced import TeamClassifierEnhanced
 
 
 def main():
@@ -256,8 +258,36 @@ def main():
     player_label = get_player_label(target_track_id, detections)
     print(f"Target player: {player_label} (track_id={target_track_id})")
     
-    # Second pass: render with scorebug
-    print("Pass 2: Rendering with scorebug...")
+    # Classify teams if we have enough data
+    print("Pass 2: Classifying teams...")
+    team_classifier = TeamClassifierEnhanced(
+        n_teams=2,
+        early_frames_count=min(300, total_frames),
+        kit_colours=None,
+        use_siglip=False
+    )
+    
+    # Collect team colors from early frames
+    cap = cv2.VideoCapture(str(video_path))
+    for frame_idx in range(min(300, total_frames)):
+        ret, frame = cap.read()
+        if not ret:
+            break
+        
+        frame_dets = [d for d in detections if d['frame'] == frame_idx]
+        for det in frame_dets:
+            team_classifier.add_observation(det['track_id'], frame, det['bbox'])
+    
+    cap.release()
+    
+    # Fit team classifier
+    if len(team_classifier.track_colors) > 0:
+        team_classifier.fit_teams()
+        if team_classifier.fitted:
+            team_classifier.assign_teams()
+    
+    # Third pass: render with full annotations
+    print("Pass 3: Rendering with annotations and scorebug...")
     cap = cv2.VideoCapture(str(video_path))
     
     frame_idx = 0
@@ -271,6 +301,9 @@ def main():
             detections_by_frame[f] = []
         detections_by_frame[f].append(d)
     
+    # Trail for target player
+    trail_positions = []
+    
     while True:
         ret, frame = cap.read()
         if not ret:
@@ -281,10 +314,71 @@ def main():
         # Get detections for this frame
         frame_detections = detections_by_frame.get(frame_idx, [])
         target_detection = None
-        for d in frame_detections:
-            if d['track_id'] == target_track_id:
-                target_detection = d
-                break
+        
+        # Update distance accumulator and draw player markers
+        for det in frame_detections:
+            track_id = det['track_id']
+            bbox = det['bbox']
+            
+            # Get team color
+            team = team_classifier.get_team(track_id) if team_classifier.fitted else None
+            
+            # Determine color based on team
+            if team == 0:
+                color = (0, 0, 255)  # Red for team A
+            elif team == 1:
+                color = (255, 0, 0)  # Blue for team B
+            else:
+                color = (200, 200, 200)  # Gray for unknown
+            
+            # Draw ellipse at player feet
+            foot_x = int((bbox[0] + bbox[2]) / 2)
+            foot_y = int(bbox[3])
+            
+            # Ellipse size based on bbox width
+            radius_x = int((bbox[2] - bbox[0]) / 2)
+            radius_y = int(radius_x * 0.3)
+            
+            if track_id == target_track_id:
+                # Target player: draw highlighted marker
+                target_detection = det
+                
+                # Draw large yellow ellipse
+                cv2.ellipse(frame, (foot_x, foot_y), (radius_x + 10, radius_y + 5), 
+                           0, 0, 360, (0, 255, 255), 3)
+                
+                # Draw arrow/triangle above player
+                arrow_tip_x = int((bbox[0] + bbox[2]) / 2)
+                arrow_tip_y = int(bbox[1] - 20)
+                arrow_base_y = int(bbox[1] - 5)
+                arrow_width = 15
+                
+                triangle_pts = np.array([
+                    [arrow_tip_x, arrow_tip_y],
+                    [arrow_tip_x - arrow_width, arrow_base_y],
+                    [arrow_tip_x + arrow_width, arrow_base_y]
+                ], np.int32)
+                
+                cv2.fillPoly(frame, [triangle_pts], (0, 255, 255))
+                cv2.polylines(frame, [triangle_pts], True, (0, 200, 200), 2)
+                
+                # Update trail
+                trail_positions.append((foot_x, foot_y))
+                if len(trail_positions) > 15:
+                    trail_positions.pop(0)
+            else:
+                # Other players: draw team-colored ellipse
+                cv2.ellipse(frame, (foot_x, foot_y), (radius_x, radius_y), 
+                           0, 0, 360, color, 2)
+        
+        # Draw fading trail for target
+        if len(trail_positions) > 1:
+            for i in range(len(trail_positions) - 1):
+                alpha = (i + 1) / len(trail_positions)
+                trail_color = (0, int(255 * alpha), int(255 * alpha))
+                thickness = max(1, int(3 * alpha))
+                cv2.line(frame, trail_positions[i], trail_positions[i + 1], 
+                        trail_color, thickness)
         
         # Update distance accumulator
         if target_detection:
@@ -303,7 +397,7 @@ def main():
         if args.show_speed and target_detection:
             speed_ms = accumulator.get_speed(target_track_id)
         
-        # Render scorebug
+        # Render distance scorebug
         frame = renderer.render(
             frame,
             player_label,

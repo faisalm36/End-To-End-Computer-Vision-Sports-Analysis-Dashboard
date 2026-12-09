@@ -520,14 +520,18 @@ def generate_scorebug(
 ):
     """Generate distance scorebug video for a processed match.
     
-    Returns 202 Accepted and generates the video asynchronously if not already generated.
-    Returns 409 if video is not processed yet."""
+    Returns 202 Accepted and generates the video synchronously.
+    Returns 409 if video is not processed yet.
+    Returns 500 if generation fails."""
     v = _get_user_video(db, user, video_id)
     
     if v.processing_status != "done":
         return JSONResponse(
             status_code=409,
-            content={"detail": "Video must be processed before generating scorebug"}
+            content={
+                "detail": "Video must be processed before generating scorebug",
+                "status": v.processing_status
+            }
         )
     
     # Check if scorebug already exists
@@ -537,28 +541,37 @@ def generate_scorebug(
     if scorebug_path.exists():
         return JSONResponse(
             status_code=200,
-            content={"detail": "Scorebug already exists", "url": f"/api/videos/{video_id}/scorebug"}
+            content={
+                "detail": "Scorebug already exists",
+                "url": f"/api/videos/{video_id}/scorebug"
+            }
         )
     
-    # Generate scorebug (synchronous for now, could be made async)
+    # Generate scorebug (synchronous, uses subprocess like main pipeline)
     from scorebug import generate_scorebug_video
     
-    result = generate_scorebug_video(
+    result_path, error_msg = generate_scorebug_video(
         v,
         output_dir,
         target_jersey=target_jersey,
         target_track_id=target_track_id
     )
     
-    if result is None:
+    if result_path is None:
         return JSONResponse(
             status_code=500,
-            content={"detail": "Failed to generate scorebug video. Check logs for details."}
+            content={
+                "detail": error_msg or "Failed to generate scorebug video",
+                "error_type": "generation_failed"
+            }
         )
     
     return JSONResponse(
         status_code=202,
-        content={"detail": "Scorebug generated", "url": f"/api/videos/{video_id}/scorebug"}
+        content={
+            "detail": "Scorebug generated successfully",
+            "url": f"/api/videos/{video_id}/scorebug"
+        }
     )
 
 
