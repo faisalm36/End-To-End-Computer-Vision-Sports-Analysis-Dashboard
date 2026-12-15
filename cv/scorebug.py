@@ -14,7 +14,14 @@ import numpy as np
 from tqdm import tqdm
 
 from .config import Config
-from .distance_scorebug import DistanceAccumulator, ScorebugRenderer, select_target_player, get_player_label
+from .distance_scorebug import (
+    DistanceAccumulator,
+    ScorebugRenderer,
+    select_target_player,
+    get_player_label,
+    load_match_info,
+    write_telemetry_json,
+)
 from .calibration import HomographyTransformEnhanced
 from .tracking import EnhancedTracker
 
@@ -88,8 +95,23 @@ def main():
         default=None,
         help='Output path for metadata JSON (player, final distance, max speed)'
     )
+
+    parser.add_argument(
+        '--telemetry-out',
+        type=str,
+        default=None,
+        help='Output path for per-frame per-track telemetry JSON (interactive overlay)'
+    )
+
+    parser.add_argument(
+        '--match-info',
+        type=str,
+        default=None,
+        help='Path to match-info.json (teams, scores, period, clock offset) for the burned-in bar'
+    )
     
     args = parser.parse_args()
+    match_info = load_match_info(args.match_info)
     
     # Validate inputs
     video_path = Path(args.video)
@@ -419,17 +441,31 @@ def main():
                 print(f"Frame {frame_idx}: Re-acquired target (ID {target_track_id} -> {current_target_id})")
             # else: target still lost, don't add to map
     
-    # Pass 3: Accumulate distance and render
+    # Pass 3: Accumulate distance (target + all tracks) and render
     print("\nPass 3: Rendering scorebug video...")
+
+    # Separate accumulator for ALL tracks (telemetry JSON). Same pipeline/GMC inputs
+    # as the target path; does not alter target distance math.
+    all_accumulator = DistanceAccumulator(
+        fps=fps,
+        max_speed_ms=11.0,
+        smoothing_window=3,
+        pitch_length_m=pitch_length,
+        pitch_width_m=pitch_width,
+        use_bbox_scaling=use_estimated,
+        typical_player_height_m=1.75
+    )
+    telemetry_tracks = {}  # track_id -> list of [frame, x1,y1,x2,y2, dist_m, speed_kmh]
     
-    # Initialize renderer
+    # Initialize renderer (bottom broadcast bar + pinned telemetry card)
     scale_factor = max(1.0, height / 1080.0)
     renderer = ScorebugRenderer(
         video_width=width,
         video_height=height,
         position=args.position,
         scale_factor=scale_factor,
-        estimated=use_estimated
+        estimated=use_estimated,
+        match_info=match_info,
     )
     
     # Try H.264 encoding (browser-compatible), fall back to mp4v then transcode
@@ -462,27 +498,58 @@ def main():
     last_distance = 0.0  # Running distance that never decreases
     
     pbar = tqdm(total=total_frames, desc="Rendering")
+    last_target_bbox = None
     for frame_idx in range(total_frames):
         ret, frame = cap.read()
         if not ret:
             break
-        
-        # Check if target is in this frame
+
+        timestamp = frame_idx / fps
+        frame_dets = all_detections[frame_idx] if frame_idx < len(all_detections) else []
+
+        # --- All-track telemetry accumulation (same pipeline as target) ---
+        for det in frame_dets:
+            tid = det.get('track_id')
+            if tid is None or tid <= 0:
+                continue
+            bbox = det['bbox']
+            if use_estimated:
+                foot_x, foot_y = det['foot']
+                bbox_height = bbox[3] - bbox[1]
+                dist_m = all_accumulator.add_position(
+                    track_id=tid,
+                    pitch_x=foot_x,
+                    pitch_y=foot_y,
+                    timestamp=timestamp,
+                    bbox_height=bbox_height,
+                )
+            else:
+                pitch_x, pitch_y = det['pitch']
+                dist_m = all_accumulator.add_position(
+                    track_id=tid,
+                    pitch_x=pitch_x,
+                    pitch_y=pitch_y,
+                    timestamp=timestamp,
+                )
+            speed = all_accumulator.get_speed(track_id=tid)
+            speed_kmh = (speed * 3.6) if speed is not None else 0.0
+            telemetry_tracks.setdefault(tid, []).append([
+                frame_idx,
+                bbox[0], bbox[1], bbox[2], bbox[3],
+                dist_m,
+                speed_kmh,
+            ])
+
+        # --- Target track (unchanged distance math via remapped track_id=0) ---
+        target_det = None
         if frame_idx in target_track_map:
             current_id = target_track_map[frame_idx]
-            frame_dets = all_detections[frame_idx]
-            
-            # Find target detection
-            target_det = None
             for det in frame_dets:
                 if det['track_id'] == current_id:
                     target_det = det
                     break
             
             if target_det:
-                # Accumulate distance
-                timestamp = frame_idx / fps
-                
                 if use_estimated:
                     # Use pixel coordinates and bbox height for estimated mode
                     foot_x, foot_y = target_det['foot']
@@ -521,6 +588,7 @@ def main():
                 bbox = target_det['bbox']
                 bbox_width = bbox[2] - bbox[0]
                 bbox_height = bbox[3] - bbox[1]
+                last_target_bbox = tuple(bbox)
                 
                 foot_x, foot_y = int(foot_x), int(foot_y)
                 
@@ -559,14 +627,18 @@ def main():
             target_distance_per_frame.append(cumulative_distance)
             speed_ms = None
         
-        # Render scorebug ALWAYS with ORIGINAL target ID (not current_id)
-        # Use target_track_id for consistent label (e.g. 'Player 20' even when re-acquired as 23, 48)
+        # Render broadcast bar + pinned telemetry card (follows target when visible)
+        # Use original target_track_id for a stable label across re-acquisitions.
         player_label = get_player_label(target_track_id, flat_detections)
         frame = renderer.render(
             frame=frame,
             player_label=player_label,
             distance_m=cumulative_distance,
-            speed_ms=speed_ms
+            speed_ms=speed_ms,
+            match_info=match_info,
+            video_time_s=timestamp,
+            telemetry_bbox=tuple(target_det['bbox']) if target_det else last_target_bbox,
+            show_telemetry=True,
         )
         
         writer.write(frame)
@@ -642,19 +714,41 @@ def main():
     if args.metadata_out:
         metadata = {
             'target_track_id': target_track_id,
+            'target_player': target_track_id,  # frontend alias
             'final_distance_m': final_distance,
             'final_distance_km': final_distance / 1000.0,
             'max_speed_ms': max_speed,
             'max_speed_kmh': max_speed_kmh,
             'estimated': use_estimated,
             'frames_tracked': len([f for f in range(total_frames) if f in target_track_map]),
-            'total_frames': total_frames
+            'total_frames': total_frames,
+            'fps': fps,
+            'width': width,
+            'height': height,
         }
         
         with open(args.metadata_out, 'w') as f:
             json.dump(metadata, f, indent=2)
         
         print(f"✓ Metadata saved: {args.metadata_out}")
+
+    # Per-frame telemetry for ALL tracks (interactive React overlay)
+    telemetry_path = args.telemetry_out
+    if telemetry_path is None and args.metadata_out:
+        # Default next to metadata when not specified
+        telemetry_path = str(Path(args.metadata_out).with_name("scorebug_telemetry.json"))
+    if telemetry_path:
+        write_telemetry_json(
+            telemetry_path,
+            fps=fps,
+            width=width,
+            height=height,
+            target_track_id=target_track_id,
+            tracks=telemetry_tracks,
+            estimated=use_estimated,
+            min_duration_s=1.0,
+        )
+        print(f"✓ Telemetry saved: {telemetry_path}")
 
 
 if __name__ == '__main__':

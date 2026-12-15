@@ -2,13 +2,160 @@
 
 Single-player focus: tracks one target player through ID switches, occlusions.
 Distance starts at 0.0 on first frame, accumulates continuously to final total.
+
+Broadcast graphic: bottom single-row match bar (teams / scores / clock / period)
+plus a separate floating telemetry card for the target player. Match chrome is
+independent of player telemetry. Rendering uses Pillow + bundled Inter TTF.
 """
 
+from __future__ import annotations
+
+import json
 import cv2
 import numpy as np
-from typing import List, Dict, Tuple, Optional
+from pathlib import Path
+from typing import List, Dict, Tuple, Optional, Any
 from collections import deque
 from scipy.ndimage import uniform_filter1d
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:  # pragma: no cover - Pillow is a declared CV dependency
+    Image = ImageDraw = ImageFont = None
+
+
+# Bundled Inter fonts (OFL) live next to this package under cv/assets/fonts.
+_FONT_DIR = Path(__file__).resolve().parent / "assets" / "fonts"
+
+DEFAULT_MATCH_INFO: Dict[str, Any] = {
+    "home_short": "HOME",
+    "away_short": "AWAY",
+    "home_color": "#1d4ed8",
+    "away_color": "#dc2626",
+    "home_score": 0,
+    "away_score": 0,
+    "period": "1H",
+    "clock_offset_s": 0,
+}
+
+
+def format_match_clock(offset_s: float, video_time_s: float) -> str:
+    """Format match clock as MM:SS from kickoff offset + video time."""
+    total = int(max(0.0, float(offset_s or 0.0) + float(video_time_s or 0.0)))
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def normalize_match_info(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Merge user match-info with sane defaults; clamp short names to 4 chars."""
+    info = dict(DEFAULT_MATCH_INFO)
+    if not raw:
+        return info
+    if "home_short" in raw and raw["home_short"] is not None:
+        info["home_short"] = str(raw["home_short"]).strip().upper()[:4] or "HOME"
+    if "away_short" in raw and raw["away_short"] is not None:
+        info["away_short"] = str(raw["away_short"]).strip().upper()[:4] or "AWAY"
+    for key in ("home_color", "away_color"):
+        if raw.get(key):
+            color = str(raw[key]).strip()
+            if not color.startswith("#"):
+                color = "#" + color
+            info[key] = color[:7]
+    for key in ("home_score", "away_score"):
+        if raw.get(key) is not None:
+            try:
+                info[key] = max(0, int(raw[key]))
+            except (TypeError, ValueError):
+                pass
+    period = raw.get("period")
+    if period is not None:
+        p = str(period).strip().upper()
+        if p in {"1H", "2H", "ET", "PEN"}:
+            info["period"] = p
+        elif p in {"1", "1ST", "FIRST"}:
+            info["period"] = "1H"
+        elif p in {"2", "2ND", "SECOND"}:
+            info["period"] = "2H"
+        else:
+            info["period"] = p[:3] or "1H"
+    if raw.get("clock_offset_s") is not None:
+        try:
+            info["clock_offset_s"] = max(0, int(float(raw["clock_offset_s"])))
+        except (TypeError, ValueError):
+            pass
+    return info
+
+
+def load_match_info(path: Optional[str | Path]) -> Dict[str, Any]:
+    """Load match-info.json if present; otherwise return defaults."""
+    if not path:
+        return dict(DEFAULT_MATCH_INFO)
+    p = Path(path)
+    if not p.exists():
+        return dict(DEFAULT_MATCH_INFO)
+    try:
+        with open(p) as f:
+            return normalize_match_info(json.load(f))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return dict(DEFAULT_MATCH_INFO)
+
+
+def _hex_to_rgba(hex_color: str, alpha: int = 255) -> Tuple[int, int, int, int]:
+    h = hex_color.lstrip("#")
+    if len(h) < 6:
+        h = (h + "000000")[:6]
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    return (r, g, b, alpha)
+
+
+def write_telemetry_json(
+    path: str | Path,
+    *,
+    fps: float,
+    width: int,
+    height: int,
+    target_track_id: Optional[int],
+    tracks: Dict[int, List[List[float]]],
+    estimated: bool = False,
+    min_duration_s: float = 1.0,
+) -> Path:
+    """Write compact per-track telemetry JSON for the interactive overlay.
+
+    Each track value is a list of
+    ``[frame, x1, y1, x2, y2, cumulative_distance_m, speed_kmh]`` rounded to
+    1 decimal where useful. Tracks shorter than ``min_duration_s`` are skipped.
+    """
+    min_frames = max(1, int(round(float(fps) * float(min_duration_s))))
+    compact: Dict[str, List[List[float]]] = {}
+    for tid, rows in tracks.items():
+        if not rows or len(rows) < min_frames:
+            continue
+        out_rows = []
+        for row in rows:
+            frame, x1, y1, x2, y2, dist_m, speed_kmh = row
+            out_rows.append([
+                int(frame),
+                round(float(x1), 1),
+                round(float(y1), 1),
+                round(float(x2), 1),
+                round(float(y2), 1),
+                round(float(dist_m), 1),
+                round(float(speed_kmh), 1) if speed_kmh is not None else None,
+            ])
+        compact[str(int(tid))] = out_rows
+
+    payload = {
+        "fps": round(float(fps), 3),
+        "width": int(width),
+        "height": int(height),
+        "target_track_id": int(target_track_id) if target_track_id is not None else None,
+        "estimated": bool(estimated),
+        "tracks": compact,
+    }
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "w") as f:
+        json.dump(payload, f, separators=(",", ":"))
+    return out
 
 
 class DistanceAccumulator:
@@ -252,183 +399,380 @@ class DistanceAccumulator:
 
 
 class ScorebugRenderer:
-    """Render distance scorebug on video frames."""
-    
+    """Render modern broadcast scorebug: bottom match bar + telemetry card.
+
+    The match bar (teams, scores, period, clock) is completely separate from
+    player telemetry. Everything scales relative to frame width so it stays
+    legible at both ~1280 px and ~3456 px.
+    """
+
     def __init__(
         self,
         video_width: int,
         video_height: int,
         position: str = "bottom-left",
         scale_factor: float = 1.0,
-        estimated: bool = False
+        estimated: bool = False,
+        match_info: Optional[Dict[str, Any]] = None,
     ):
-        """Initialize scorebug renderer.
-        
-        Args:
-            video_width: Video width in pixels
-            video_height: Video height in pixels
-            position: Position of scorebug ("bottom-left", "bottom-right", "top-left", "top-right")
-            scale_factor: Scale factor for scorebug size (1.0 = default, 2.0 = 2x larger for 4K)
-            estimated: Whether distances are estimated (no calibration)
-        """
         self.video_width = video_width
         self.video_height = video_height
-        self.position = position
+        # Kept for API compatibility; the new design always hugs the bottom.
+        self.position = position or "bottom-left"
         self.scale_factor = scale_factor
         self.estimated = estimated
-        
-        # Scorebug should be 22-25% of frame width for readability on broadcast footage
-        target_scorebug_width_ratio = 0.23  # 23% of frame width
-        base_width = 1920  # Reference width where scale_factor=1.0 gives good results
-        
-        # Scale relative to frame width to maintain proportion
-        width_scale = video_width / base_width
-        self.effective_scale = scale_factor * width_scale
-        
-        # Font scale for large readable text (bold)
-        self.base_font_scale = 1.2 * self.effective_scale
-        self.base_thickness = max(2, int(3 * self.effective_scale))
-        self.base_padding = int(20 * self.effective_scale)
-        self.base_margin = int(30 * self.effective_scale)
-        
+        self.match_info = normalize_match_info(match_info)
+
+        # Scale from frame width (reference: 1920 px HD broadcast).
+        base_width = 1920.0
+        self.s = max(0.55, (video_width / base_width) * float(scale_factor))
+
+        self.bar_h = max(36, int(52 * self.s))
+        self.bar_margin = max(8, int(14 * self.s))
+        self.chip_gap = max(4, int(8 * self.s))
+        self.chip_pad_x = max(8, int(14 * self.s))
+        self.chip_radius = max(4, int(6 * self.s))
+        self.score_box_w = max(28, int(40 * self.s))
+        self.swatch = max(8, int(12 * self.s))
+
+        self._font_team = self._load_font("Inter-SemiBold.ttf", max(14, int(20 * self.s)))
+        self._font_score = self._load_font("Inter-Bold.ttf", max(18, int(26 * self.s)))
+        self._font_clock = self._load_font("Inter-Bold.ttf", max(18, int(28 * self.s)))
+        self._font_period = self._load_font("Inter-Medium.ttf", max(12, int(16 * self.s)))
+        self._font_telem_num = self._load_font("Inter-Bold.ttf", max(22, int(34 * self.s)))
+        self._font_telem_unit = self._load_font("Inter-Regular.ttf", max(11, int(14 * self.s)))
+        self._font_telem_label = self._load_font("Inter-Medium.ttf", max(11, int(13 * self.s)))
+
+        # Legacy fields referenced by older tests / callers
+        self.effective_scale = self.s
+        self.base_font_scale = 1.2 * self.s
+        self.base_thickness = max(2, int(3 * self.s))
+        self.base_padding = int(20 * self.s)
+        self.base_margin = self.bar_margin
+
+    @staticmethod
+    def _load_font(name: str, size: int):
+        if ImageFont is None:
+            return None
+        path = _FONT_DIR / name
+        try:
+            if path.exists():
+                return ImageFont.truetype(str(path), size=size)
+        except OSError:
+            pass
+        try:
+            return ImageFont.load_default()
+        except Exception:
+            return None
+
     def render(
         self,
         frame: np.ndarray,
         player_label: str,
         distance_m: float,
-        speed_ms: Optional[float] = None
+        speed_ms: Optional[float] = None,
+        *,
+        match_info: Optional[Dict[str, Any]] = None,
+        video_time_s: float = 0.0,
+        telemetry_bbox: Optional[Tuple[float, float, float, float]] = None,
+        show_telemetry: bool = True,
+        show_bar: bool = True,
     ) -> np.ndarray:
-        """Render scorebug on frame.
-        
-        Args:
-            frame: Video frame (BGR)
-            player_label: Player label (name, number, or ID)
-            distance_m: Distance covered in meters
-            speed_ms: Optional current speed in m/s
-        
-        Returns:
-            Frame with scorebug rendered
-        """
-        # Build text lines
-        # Show metres below 1000m (1 decimal), km above (2 decimals)
-        if distance_m < 1000.0:
-            distance_text = f"Distance {distance_m:.1f} m"
-        else:
-            distance_text = f"Distance {distance_m / 1000.0:.2f} km"
-        
-        # Mark as estimated if no calibration
-        if self.estimated:
-            distance_text += " (est.)"
-        
-        lines = [
-            player_label,
-            distance_text
-        ]
-        # Always show speed line (or '-- km/h' if not available)
-        if speed_ms is not None:
-            speed_kmh = speed_ms * 3.6
-            lines.append(f"{speed_kmh:.1f} km/h")
-        else:
-            lines.append("-- km/h")
-        
-        # Measure text
-        font = cv2.FONT_HERSHEY_SIMPLEX
-        font_scale = self.base_font_scale
-        thickness = self.base_thickness
-        
-        line_heights = []
-        line_widths = []
-        for line in lines:
-            (w, h), baseline = cv2.getTextSize(line, font, font_scale, thickness)
-            line_heights.append(h + baseline)
-            line_widths.append(w)
-        
-        max_width = max(line_widths)
-        total_height = sum(line_heights) + (len(lines) - 1) * self.base_padding // 2
-        
-        # Box dimensions
-        box_width = max_width + 2 * self.base_padding
-        box_height = total_height + 2 * self.base_padding
-        
-        # Position
-        if self.position == "bottom-left":
-            x = self.base_margin
-            y = self.video_height - self.base_margin - box_height
-        elif self.position == "bottom-right":
-            x = self.video_width - self.base_margin - box_width
-            y = self.video_height - self.base_margin - box_height
-        elif self.position == "top-left":
-            x = self.base_margin
-            y = self.base_margin
-        else:  # top-right
-            x = self.video_width - self.base_margin - box_width
-            y = self.base_margin
-        
-        # Clamp to frame bounds
-        x = max(0, min(x, self.video_width - box_width))
-        y = max(0, min(y, self.video_height - box_height))
-        
-        # Draw semi-transparent rounded box
-        overlay = frame.copy()
-        
-        # Rounded rectangle (approximate with cv2.rectangle + corner circles)
-        corner_radius = int(8 * self.scale_factor)
-        
-        # Main rectangle
-        cv2.rectangle(
-            overlay,
-            (x + corner_radius, y),
-            (x + box_width - corner_radius, y + box_height),
-            (0, 0, 0),
-            -1
-        )
-        cv2.rectangle(
-            overlay,
-            (x, y + corner_radius),
-            (x + box_width, y + box_height - corner_radius),
-            (0, 0, 0),
-            -1
-        )
-        
-        # Corner circles
-        cv2.circle(overlay, (x + corner_radius, y + corner_radius), corner_radius, (0, 0, 0), -1)
-        cv2.circle(overlay, (x + box_width - corner_radius, y + corner_radius), corner_radius, (0, 0, 0), -1)
-        cv2.circle(overlay, (x + corner_radius, y + box_height - corner_radius), corner_radius, (0, 0, 0), -1)
-        cv2.circle(overlay, (x + box_width - corner_radius, y + box_height - corner_radius), corner_radius, (0, 0, 0), -1)
-        
-        # Blend with transparency
-        alpha = 0.75
-        frame = cv2.addWeighted(overlay, alpha, frame, 1 - alpha, 0)
-        
-        # Draw text lines
-        text_y = y + self.base_padding + line_heights[0]
-        for i, line in enumerate(lines):
-            # Center text in box
-            text_x = x + self.base_padding
-            
-            # First line (player label) in bold white
-            if i == 0:
-                color = (255, 255, 255)
-                line_thickness = thickness + 1
-            else:
-                color = (200, 200, 200)
-                line_thickness = thickness
-            
-            cv2.putText(
-                frame,
-                line,
-                (text_x, text_y),
-                font,
-                font_scale,
-                color,
-                line_thickness,
-                cv2.LINE_AA
+        """Render match bar + optional telemetry card onto a BGR frame."""
+        if Image is None:
+            raise RuntimeError("Pillow is required for ScorebugRenderer")
+
+        info = normalize_match_info(match_info or self.match_info)
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        base = Image.fromarray(rgb).convert("RGBA")
+        overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+
+        if show_bar:
+            self._draw_match_bar(draw, info, video_time_s)
+
+        if show_telemetry:
+            self._draw_telemetry_card(
+                draw,
+                player_label=player_label,
+                distance_m=distance_m,
+                speed_ms=speed_ms,
+                bbox=telemetry_bbox,
             )
-            
-            if i < len(lines) - 1:
-                text_y += line_heights[i] + self.base_padding // 2
-        
-        return frame
+
+        composed = Image.alpha_composite(base, overlay).convert("RGB")
+        return cv2.cvtColor(np.array(composed), cv2.COLOR_RGB2BGR)
+
+    def _text_size(self, draw: "ImageDraw.ImageDraw", text: str, font) -> Tuple[int, int]:
+        if font is None:
+            return (len(text) * 8, 12)
+        box = draw.textbbox((0, 0), text, font=font)
+        return box[2] - box[0], box[3] - box[1]
+
+    def _rounded_rect(
+        self,
+        draw: "ImageDraw.ImageDraw",
+        xy: Tuple[int, int, int, int],
+        fill: Tuple[int, int, int, int],
+        radius: int,
+        outline: Optional[Tuple[int, int, int, int]] = None,
+        width: int = 1,
+    ) -> None:
+        draw.rounded_rectangle(xy, radius=radius, fill=fill, outline=outline, width=width)
+
+    def _draw_match_bar(
+        self,
+        draw: "ImageDraw.ImageDraw",
+        info: Dict[str, Any],
+        video_time_s: float,
+    ) -> None:
+        w, h = self.video_width, self.video_height
+        margin = self.bar_margin
+        bar_h = self.bar_h
+        # Elongated single-row bar hugging the bottom with side insets.
+        bar_w = w - 2 * margin
+        x0 = margin
+        y0 = h - margin - bar_h
+        x1 = x0 + bar_w
+        y1 = y0 + bar_h
+        radius = max(6, int(10 * self.s))
+
+        # Soft drop shadow (subtle depth, no neon/glow).
+        sh = max(2, int(3 * self.s))
+        self._rounded_rect(
+            draw,
+            (x0, y0 + sh, x1, y1 + sh),
+            (0, 0, 0, 70),
+            radius,
+        )
+        # Translucent body so grass reads through.
+        self._rounded_rect(draw, (x0, y0, x1, y1), (12, 16, 22, 168), radius)
+        # Thin top bevel highlight + soft rim.
+        draw.line(
+            (x0 + radius, y0 + 1, x1 - radius, y0 + 1),
+            fill=(255, 255, 255, 48),
+            width=max(1, int(1 * self.s)),
+        )
+        draw.rounded_rectangle(
+            (x0, y0, x1, y1),
+            radius=radius,
+            outline=(255, 255, 255, 36),
+            width=max(1, int(1 * self.s)),
+        )
+
+        clock = format_match_clock(info.get("clock_offset_s", 0), video_time_s)
+        home_short = info["home_short"]
+        away_short = info["away_short"]
+        home_score = str(info["home_score"])
+        away_score = str(info["away_score"])
+        period = info["period"]
+
+        # Layout: [HOME chip][score]  [CLOCK]  [score][AWAY chip]  [period]
+        # Clock is centred between the two score boxes.
+        cy = y0 + bar_h // 2
+        gap = self.chip_gap
+        pad = self.chip_pad_x
+
+        # Measure chips
+        home_tw, home_th = self._text_size(draw, home_short, self._font_team)
+        away_tw, away_th = self._text_size(draw, away_short, self._font_team)
+        hs_w, hs_h = self._text_size(draw, home_score, self._font_score)
+        as_w, as_h = self._text_size(draw, away_score, self._font_score)
+        clock_w, clock_h = self._text_size(draw, clock, self._font_clock)
+        period_w, period_h = self._text_size(draw, period, self._font_period)
+
+        team_chip_h = bar_h - max(8, int(12 * self.s))
+        score_box_h = team_chip_h
+        score_box_w = max(self.score_box_w, hs_w + pad, as_w + pad)
+        home_chip_w = self.swatch + pad // 2 + home_tw + pad
+        away_chip_w = self.swatch + pad // 2 + away_tw + pad
+        clock_chip_w = clock_w + pad * 2
+        clock_chip_h = team_chip_h
+        period_chip_w = period_w + pad
+
+        # Center cluster: home_chip | home_score | clock | away_score | away_chip
+        cluster_w = (
+            home_chip_w + gap + score_box_w + gap + clock_chip_w + gap
+            + score_box_w + gap + away_chip_w
+        )
+        cx = x0 + (bar_w - cluster_w) // 2
+        chip_y = y0 + (bar_h - team_chip_h) // 2
+
+        def chip_bg(xy, fill=(255, 255, 255, 22)):
+            self._rounded_rect(draw, xy, fill, self.chip_radius)
+
+        # Home team chip
+        hx0 = cx
+        chip_bg((hx0, chip_y, hx0 + home_chip_w, chip_y + team_chip_h))
+        sw = self.swatch
+        sw_x = hx0 + pad // 2
+        sw_y = chip_y + (team_chip_h - sw) // 2
+        draw.rounded_rectangle(
+            (sw_x, sw_y, sw_x + sw, sw_y + sw),
+            radius=max(2, sw // 4),
+            fill=_hex_to_rgba(info["home_color"], 255),
+        )
+        draw.text(
+            (sw_x + sw + pad // 2, cy - home_th // 2 - 1),
+            home_short,
+            font=self._font_team,
+            fill=(245, 247, 250, 255),
+        )
+
+        # Home score box (own chip — never run together with away)
+        sx0 = hx0 + home_chip_w + gap
+        chip_bg((sx0, chip_y, sx0 + score_box_w, chip_y + score_box_h), fill=(0, 0, 0, 90))
+        draw.text(
+            (sx0 + (score_box_w - hs_w) // 2, cy - hs_h // 2 - 1),
+            home_score,
+            font=self._font_score,
+            fill=(255, 255, 255, 255),
+        )
+
+        # Match clock — prominent, centred between score boxes
+        clk_x0 = sx0 + score_box_w + gap
+        chip_bg(
+            (clk_x0, chip_y, clk_x0 + clock_chip_w, chip_y + clock_chip_h),
+            fill=(255, 255, 255, 32),
+        )
+        draw.text(
+            (clk_x0 + (clock_chip_w - clock_w) // 2, cy - clock_h // 2 - 1),
+            clock,
+            font=self._font_clock,
+            fill=(255, 255, 255, 255),
+        )
+
+        # Away score box
+        asx0 = clk_x0 + clock_chip_w + gap
+        chip_bg((asx0, chip_y, asx0 + score_box_w, chip_y + score_box_h), fill=(0, 0, 0, 90))
+        draw.text(
+            (asx0 + (score_box_w - as_w) // 2, cy - as_h // 2 - 1),
+            away_score,
+            font=self._font_score,
+            fill=(255, 255, 255, 255),
+        )
+
+        # Away team chip
+        ax0 = asx0 + score_box_w + gap
+        chip_bg((ax0, chip_y, ax0 + away_chip_w, chip_y + team_chip_h))
+        asw_x = ax0 + pad // 2
+        draw.rounded_rectangle(
+            (asw_x, sw_y, asw_x + sw, sw_y + sw),
+            radius=max(2, sw // 4),
+            fill=_hex_to_rgba(info["away_color"], 255),
+        )
+        draw.text(
+            (asw_x + sw + pad // 2, cy - away_th // 2 - 1),
+            away_short,
+            font=self._font_team,
+            fill=(245, 247, 250, 255),
+        )
+
+        # Period chip (1H/2H) on the right of the bar
+        px1 = x1 - pad
+        px0 = px1 - period_chip_w
+        py0 = chip_y
+        if px0 > ax0 + away_chip_w + gap:
+            chip_bg((px0, py0, px1, py0 + team_chip_h), fill=(255, 255, 255, 18))
+            draw.text(
+                (px0 + (period_chip_w - period_w) // 2, cy - period_h // 2 - 1),
+                period,
+                font=self._font_period,
+                fill=(210, 214, 220, 255),
+            )
+
+    def _draw_telemetry_card(
+        self,
+        draw: "ImageDraw.ImageDraw",
+        *,
+        player_label: str,
+        distance_m: float,
+        speed_ms: Optional[float],
+        bbox: Optional[Tuple[float, float, float, float]],
+    ) -> None:
+        # Large sans-serif numbers, minimal labels. Separate from match bar.
+        if distance_m < 1000.0:
+            dist_num = f"{distance_m:.1f}"
+            dist_unit = "m"
+        else:
+            dist_num = f"{distance_m / 1000.0:.2f}"
+            dist_unit = "km"
+        if self.estimated:
+            dist_unit = f"{dist_unit} est."
+
+        if speed_ms is not None:
+            speed_num = f"{speed_ms * 3.6:.1f}"
+        else:
+            speed_num = "--"
+        speed_unit = "km/h"
+
+        label = player_label or "Player"
+        pad_x = max(10, int(16 * self.s))
+        pad_y = max(8, int(12 * self.s))
+        gap = max(6, int(10 * self.s))
+
+        dn_w, dn_h = self._text_size(draw, dist_num, self._font_telem_num)
+        du_w, du_h = self._text_size(draw, dist_unit, self._font_telem_unit)
+        sn_w, sn_h = self._text_size(draw, speed_num, self._font_telem_num)
+        su_w, su_h = self._text_size(draw, speed_unit, self._font_telem_unit)
+        lb_w, lb_h = self._text_size(draw, label, self._font_telem_label)
+
+        col1_w = max(dn_w + 4 + du_w, sn_w + 4 + su_w)
+        card_w = max(col1_w, lb_w) + pad_x * 2
+        row_h = max(dn_h, sn_h) + 2
+        card_h = pad_y + lb_h + gap // 2 + row_h + gap // 3 + row_h + pad_y
+
+        # Anchor near player bbox (above head); fall back to upper-left inset.
+        if bbox is not None:
+            x1, y1, x2, y2 = bbox
+            cx = (float(x1) + float(x2)) / 2.0
+            card_x = int(cx - card_w / 2)
+            card_y = int(float(y1) - card_h - max(8, int(12 * self.s)))
+        else:
+            card_x = self.bar_margin
+            card_y = self.bar_margin
+
+        # Clamp inside frame (above the match bar).
+        max_y = self.video_height - self.bar_margin - self.bar_h - card_h - 4
+        card_x = max(4, min(card_x, self.video_width - card_w - 4))
+        card_y = max(4, min(card_y, max(4, max_y)))
+
+        radius = max(8, int(14 * self.s))
+        self._rounded_rect(
+            draw,
+            (card_x, card_y, card_x + card_w, card_y + card_h),
+            (10, 14, 20, 175),
+            radius,
+            outline=(255, 255, 255, 40),
+            width=max(1, int(1 * self.s)),
+        )
+        # Thin top highlight
+        draw.line(
+            (card_x + radius, card_y + 1, card_x + card_w - radius, card_y + 1),
+            fill=(255, 255, 255, 50),
+            width=max(1, int(1 * self.s)),
+        )
+
+        tx = card_x + pad_x
+        ty = card_y + pad_y
+        draw.text((tx, ty), label, font=self._font_telem_label, fill=(190, 196, 205, 255))
+        ty += lb_h + gap // 2
+
+        draw.text((tx, ty), dist_num, font=self._font_telem_num, fill=(255, 255, 255, 255))
+        draw.text(
+            (tx + dn_w + 4, ty + dn_h - du_h - 2),
+            dist_unit,
+            font=self._font_telem_unit,
+            fill=(180, 186, 196, 255),
+        )
+        ty += row_h + gap // 3
+        draw.text((tx, ty), speed_num, font=self._font_telem_num, fill=(255, 255, 255, 255))
+        draw.text(
+            (tx + sn_w + 4, ty + sn_h - su_h - 2),
+            speed_unit,
+            font=self._font_telem_unit,
+            fill=(180, 186, 196, 255),
+        )
 
 
 def select_target_player(
