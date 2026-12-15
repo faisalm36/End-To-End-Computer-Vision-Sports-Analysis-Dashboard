@@ -371,12 +371,18 @@ def test_scorebug_force_regeneration(client, alice, tmp_root, monkeypatch):
         # Write to output_path if provided (atomic replace mode)
         output_path = kwargs.get('output_path') or (out_dir / "scorebug.mp4")
         metadata_path = kwargs.get('metadata_path') or (out_dir / "scorebug_metadata.json")
+        telem_path = kwargs.get('telemetry_path') or (out_dir / "scorebug_telemetry.json")
         output_path.write_bytes(FAKE_MP4 + b"NEW")
         import json, time
         metadata_path.write_text(json.dumps({
             "target_track_id": kwargs.get('target_track_id') or 10,
             "final_distance_m": 20.0,
             "generated_at": time.time()
+        }))
+        telem_path.write_text(json.dumps({
+            "fps": 30, "width": 640, "height": 480,
+            "target_track_id": kwargs.get('target_track_id') or 10,
+            "tracks": {"10": [[0, 1, 2, 3, 4, 0.0, 0.0]] * 40},
         }))
         return output_path, None
     
@@ -396,9 +402,76 @@ def test_scorebug_force_regeneration(client, alice, tmp_root, monkeypatch):
     
     # Check that new file was written
     assert scorebug_path.read_bytes() == FAKE_MP4 + b"NEW"
+    assert (output_dir / "scorebug_telemetry.json").exists()
     
     # Third POST with different target: should regenerate even without force
     response3 = client.post(f"/api/videos/{video_id}/scorebug?target_track_id=99", headers=alice)
     assert response3.status_code == 202
     assert len(call_count) == 2, "Should call generate when target differs"
     assert call_count[1]['target_track_id'] == 99
+
+
+def test_match_info_get_put_and_telemetry(client, alice, tmp_root):
+    """Match-info defaults + PUT, and scorebug telemetry GET."""
+    r = upload(client, alice)
+    video_id = r.json()["video_id"]
+    assert client.get(f"/api/videos/{video_id}", headers=alice).json()["status"] == "done"
+
+    # Defaults when file missing
+    g = client.get(f"/api/videos/{video_id}/match-info", headers=alice)
+    assert g.status_code == 200
+    assert g.json()["home_short"] == "HOME"
+    assert g.json()["period"] == "1H"
+    assert g.json()["clock_offset_s"] == 0
+
+    put = client.put(
+        f"/api/videos/{video_id}/match-info",
+        headers=alice,
+        json={
+            "home_short": "arsenal",
+            "away_short": "city",
+            "home_color": "#ff0000",
+            "away_color": "#00ff00",
+            "home_score": 2,
+            "away_score": 1,
+            "period": "2H",
+            "clock_offset_s": 2700,
+        },
+    )
+    assert put.status_code == 200
+    body = put.json()
+    assert body["home_short"] == "ARSE"
+    assert body["away_short"] == "CITY"
+    assert body["home_score"] == 2
+    assert body["period"] == "2H"
+    assert body["clock_offset_s"] == 2700
+
+    g2 = client.get(f"/api/videos/{video_id}/match-info", headers=alice)
+    assert g2.json() == body
+
+    bad = client.put(
+        f"/api/videos/{video_id}/match-info",
+        headers=alice,
+        json={"period": "Q1"},
+    )
+    assert bad.status_code == 422
+
+    # Telemetry 404 until file exists
+    t404 = client.get(f"/api/videos/{video_id}/scorebug/telemetry", headers=alice)
+    assert t404.status_code == 404
+
+    output_dir = Path(settings.CV_OUTPUT_DIR) / f"video_{video_id}"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    telem = {
+        "fps": 30.0,
+        "width": 1280,
+        "height": 720,
+        "target_track_id": 7,
+        "estimated": True,
+        "tracks": {"7": [[0, 10.0, 20.0, 30.0, 80.0, 0.0, 0.0]]},
+    }
+    (output_dir / "scorebug_telemetry.json").write_text(json.dumps(telem))
+    t = client.get(f"/api/videos/{video_id}/scorebug/telemetry", headers=alice)
+    assert t.status_code == 200
+    assert t.json()["target_track_id"] == 7
+    assert "7" in t.json()["tracks"]

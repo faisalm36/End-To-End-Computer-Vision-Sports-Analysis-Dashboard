@@ -583,13 +583,18 @@ def generate_scorebug(
     
     temp_video = None
     temp_meta = None
+    temp_telem = None
+    telemetry_path = output_dir / "scorebug_telemetry.json"
     
     try:
+        output_dir.mkdir(parents=True, exist_ok=True)
         # Create temp files in same directory for atomic rename
         with tempfile.NamedTemporaryFile(mode='wb', suffix='.mp4', dir=output_dir, delete=False) as f:
             temp_video = Path(f.name)
         with tempfile.NamedTemporaryFile(mode='w', suffix='.json', dir=output_dir, delete=False) as f:
             temp_meta = Path(f.name)
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.json', dir=output_dir, delete=False) as f:
+            temp_telem = Path(f.name)
         
         result_path, error_msg = generate_scorebug_video(
             v,
@@ -597,15 +602,15 @@ def generate_scorebug(
             target_jersey=target_jersey,
             target_track_id=target_track_id,
             output_path=temp_video,
-            metadata_path=temp_meta
+            metadata_path=temp_meta,
+            telemetry_path=temp_telem,
         )
         
         if result_path is None:
             # Clean up temp files on failure
-            if temp_video and temp_video.exists():
-                temp_video.unlink()
-            if temp_meta and temp_meta.exists():
-                temp_meta.unlink()
+            for p in (temp_video, temp_meta, temp_telem):
+                if p and p.exists():
+                    p.unlink()
             
             return JSONResponse(
                 status_code=500,
@@ -626,6 +631,10 @@ def generate_scorebug(
         # Atomically replace old files
         temp_video.rename(scorebug_path)
         temp_meta.rename(meta_path)
+        if temp_telem.exists() and temp_telem.stat().st_size > 0:
+            temp_telem.rename(telemetry_path)
+        elif temp_telem.exists():
+            temp_telem.unlink()
         
         # Clean up old metadata file if exists
         if old_meta_path.exists() and old_meta_path != meta_path:
@@ -636,16 +645,12 @@ def generate_scorebug(
     
     except Exception as e:
         # Clean up temp files on any error
-        if temp_video and temp_video.exists():
-            try:
-                temp_video.unlink()
-            except:
-                pass
-        if temp_meta and temp_meta.exists():
-            try:
-                temp_meta.unlink()
-            except:
-                pass
+        for p in (temp_video, temp_meta, temp_telem):
+            if p and p.exists():
+                try:
+                    p.unlink()
+                except:
+                    pass
         
         log.error(f"Error generating scorebug: {e}", exc_info=True)
         return JSONResponse(
@@ -722,3 +727,119 @@ def get_scorebug_metadata(
         metadata = json.load(f)
     
     return metadata
+
+
+DEFAULT_MATCH_INFO = {
+    "home_short": "HOME",
+    "away_short": "AWAY",
+    "home_color": "#1d4ed8",
+    "away_color": "#dc2626",
+    "home_score": 0,
+    "away_score": 0,
+    "period": "1H",
+    "clock_offset_s": 0,
+}
+
+
+def _match_info_path(video_id: int) -> Path:
+    return Path(settings.CV_OUTPUT_DIR) / f"video_{video_id}" / "match-info.json"
+
+
+def _normalize_match_info_payload(raw: Optional[dict]) -> dict:
+    """Validate/normalize match-info fields for GET defaults and PUT writes."""
+    info = dict(DEFAULT_MATCH_INFO)
+    if not isinstance(raw, dict):
+        return info
+
+    if raw.get("home_short") is not None:
+        info["home_short"] = str(raw["home_short"]).strip().upper()[:4] or "HOME"
+    if raw.get("away_short") is not None:
+        info["away_short"] = str(raw["away_short"]).strip().upper()[:4] or "AWAY"
+
+    for key in ("home_color", "away_color"):
+        if raw.get(key):
+            color = str(raw[key]).strip()
+            if not color.startswith("#"):
+                color = "#" + color
+            # Accept #RGB or #RRGGBB
+            if len(color) == 4:
+                color = "#" + "".join(c * 2 for c in color[1:])
+            info[key] = color[:7]
+
+    for key in ("home_score", "away_score"):
+        if raw.get(key) is not None:
+            try:
+                info[key] = max(0, int(raw[key]))
+            except (TypeError, ValueError) as e:
+                raise HTTPException(status_code=422, detail=f"Invalid {key}") from e
+
+    if raw.get("period") is not None:
+        p = str(raw["period"]).strip().upper()
+        if p in {"1", "1ST", "FIRST"}:
+            p = "1H"
+        elif p in {"2", "2ND", "SECOND"}:
+            p = "2H"
+        if p not in {"1H", "2H", "ET", "PEN"}:
+            raise HTTPException(status_code=422, detail="period must be 1H, 2H, ET, or PEN")
+        info["period"] = p
+
+    if raw.get("clock_offset_s") is not None:
+        try:
+            info["clock_offset_s"] = max(0, int(float(raw["clock_offset_s"])))
+        except (TypeError, ValueError) as e:
+            raise HTTPException(status_code=422, detail="Invalid clock_offset_s") from e
+
+    return info
+
+
+@router.get("/{video_id}/match-info")
+def get_match_info(
+    video_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Return per-video scorebug match branding (teams, scores, period, clock offset)."""
+    _get_user_video(db, user, video_id)
+    path = _match_info_path(video_id)
+    if path.exists():
+        try:
+            with open(path) as f:
+                return _normalize_match_info_payload(json.load(f))
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+    return dict(DEFAULT_MATCH_INFO)
+
+
+@router.put("/{video_id}/match-info")
+def put_match_info(
+    video_id: int,
+    body: dict = Body(...),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Create/update match-info.json in the video's cv_outputs dir (no DB migration)."""
+    _get_user_video(db, user, video_id)
+    info = _normalize_match_info_payload(body)
+    path = _match_info_path(video_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(info, f, indent=2)
+    return info
+
+
+@router.get("/{video_id}/scorebug/telemetry")
+def get_scorebug_telemetry(
+    video_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Per-frame telemetry for all tracked players (hover overlay on VideoResults)."""
+    _get_user_video(db, user, video_id)
+    path = Path(settings.CV_OUTPUT_DIR) / f"video_{video_id}" / "scorebug_telemetry.json"
+    if not path.exists():
+        raise HTTPException(
+            status_code=404,
+            detail="Scorebug telemetry not found. Generate the scorebug first.",
+        )
+    with open(path) as f:
+        return json.load(f)
