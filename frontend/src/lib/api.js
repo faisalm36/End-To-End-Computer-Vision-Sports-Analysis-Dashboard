@@ -748,3 +748,19 @@ export function getScorebugVideoUrl(videoId, metadata) {
   const v = metadata?.generated_at || Date.now();
   return `${API_BASE}/api/videos/${encodeURIComponent(videoId)}/scorebug?token=${token}&v=${v}`;
 }
+
+export function getScorebugTelemetry(videoId, opts) {
+  return request(`/api/videos/${encodeURIComponent(videoId)}/scorebug/telemetry`, opts);
+}
+
+export function getMatchInfo(videoId, opts) {
+  return request(`/api/videos/${encodeURIComponent(videoId)}/match-info`, opts);
+}
+
+export function putMatchInfo(videoId, body, opts) {
+  return request(`/api/videos/${encodeURIComponent(videoId)}/match-info`, {
+    method: 'PUT',
+    body,
+    ...opts,
+  });
+}

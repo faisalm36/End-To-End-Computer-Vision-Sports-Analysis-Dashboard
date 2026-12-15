@@ -7,12 +7,25 @@ import { ErrorBanner, NoticeBanner, Skeleton, StatusBadge } from '../components/
 import MatchScore from '../components/MatchScore';
 import VideoTags from '../components/VideoTags';
 import Dashboard from '../Dashboard';
-import { getVideo, getVideoStats, videoError, videoProgress, generateScorebug, getScorebugVideoUrl, getScorebugMetadata } from '../lib/api';
+import {
+  getVideo,
+  getVideoStats,
+  videoError,
+  videoProgress,
+  generateScorebug,
+  getScorebugVideoUrl,
+  getScorebugMetadata,
+  getScorebugTelemetry,
+  getMatchInfo,
+  putMatchInfo,
+  videoSourceSrc,
+} from '../lib/api';
 import { formatDate, formatDuration, matchOf, videoTitle } from '../lib/format';
 import { VIDEO_TYPES } from '../lib/api';
 import { addEtaSample } from '../lib/progressSteps';
 import { SAMPLE_PLAYERS, SAMPLE_VIDEOS } from '../lib/sampleData';
 import { useTagIndex } from '../lib/useTagIndex';
+import InteractiveScorebug from '../components/scorebug/InteractiveScorebug';
 
 const POLL_MS = 2000;
 
@@ -66,12 +79,16 @@ function VideoMetaChips({ video }) {
 
 const backLink = `rounded text-body text-fg-muted hover:text-fg ${focusRing}`;
 
-function ScorebugSection({ videoId, stats }) {
+function ScorebugSection({ videoId, stats, video }) {
   const [scorebugUrl, setScorebugUrl] = useState(null);
   const [scorebugMeta, setScorebugMeta] = useState(null);
+  const [telemetry, setTelemetry] = useState(null);
+  const [matchInfo, setMatchInfo] = useState(null);
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState(null);
   const [selectedPlayer, setSelectedPlayer] = useState('');
+
+  const sourceUrl = videoSourceSrc(video);
 
   // Build player options from stats
   const playerOptions = stats
@@ -84,62 +101,66 @@ function ScorebugSection({ videoId, stats }) {
     })) || [];
 
   useEffect(() => {
-    // Check if scorebug already exists
     checkScorebugExists();
+    getMatchInfo(videoId)
+      .then(setMatchInfo)
+      .catch(() => setMatchInfo(null));
   }, [videoId]);
+
+  const loadTelemetry = () =>
+    getScorebugTelemetry(videoId)
+      .then(setTelemetry)
+      .catch(() => setTelemetry(null));
 
   const checkScorebugExists = () => {
     getScorebugMetadata(videoId)
       .then((meta) => {
         setScorebugMeta(meta);
-        const url = getScorebugVideoUrl(videoId);
+        const url = getScorebugVideoUrl(videoId, meta);
         setScorebugUrl(url);
+        loadTelemetry();
       })
       .catch(() => {
-        // Scorebug doesn't exist yet
         setScorebugMeta(null);
         setScorebugUrl(null);
+        setTelemetry(null);
       });
   };
 
   const handleGenerate = async (regenerate = false) => {
     setGenerating(true);
     setError(null);
-    
-    // Clear existing scorebug while regenerating
+
     if (regenerate) {
       setScorebugUrl(null);
       setScorebugMeta(null);
+      setTelemetry(null);
     }
 
     try {
-      // Extract jersey number if player selected
       let targetJersey = null;
       if (selectedPlayer && selectedPlayer.startsWith('jersey:')) {
         const player = playerOptions.find((p) => p.value === selectedPlayer);
         targetJersey = player?.jersey;
       }
 
-      // Generate scorebug with force=true if regenerating
-      const response = await generateScorebug(videoId, { 
+      const response = await generateScorebug(videoId, {
         target_jersey: targetJersey,
-        force: regenerate
+        force: regenerate,
       });
 
-      // Check if it succeeded (202 or 200)
       if (response.error_type === 'generation_failed') {
         setError(response.detail || 'Failed to generate scorebug video');
         setGenerating(false);
         return;
       }
 
-      // Poll for completion with timeout
       let attempts = 0;
-      const maxAttempts = 180; // 3 minutes (1 second intervals)
-      
+      const maxAttempts = 180;
+
       const pollInterval = setInterval(() => {
         attempts++;
-        
+
         if (attempts > maxAttempts) {
           clearInterval(pollInterval);
           setError('Scorebug generation timed out. Please try again.');
@@ -151,9 +172,8 @@ function ScorebugSection({ videoId, stats }) {
           .then((meta) => {
             clearInterval(pollInterval);
             setScorebugMeta(meta);
-            // Pass metadata for cache busting
-            const url = getScorebugVideoUrl(videoId, meta);
-            setScorebugUrl(url);
+            setScorebugUrl(getScorebugVideoUrl(videoId, meta));
+            loadTelemetry();
             setGenerating(false);
           })
           .catch(() => {
@@ -167,41 +187,38 @@ function ScorebugSection({ videoId, stats }) {
     }
   };
 
+  const playerSelect = (id) =>
+    playerOptions.length > 0 && (
+      <div className="mt-4">
+        <label htmlFor={id} className="mb-2 block text-sm font-medium text-fg">
+          Select Player (optional)
+        </label>
+        <select
+          id={id}
+          value={selectedPlayer}
+          onChange={(e) => setSelectedPlayer(e.target.value)}
+          className="w-full max-w-xs rounded-md border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-fg"
+        >
+          <option value="">Longest-tracked player (default)</option>
+          {playerOptions.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+      </div>
+    );
+
   if (!scorebugUrl && !generating && !error) {
-    // Show generate form
     return (
-      <div className={`${card} p-5 sm:p-6 mt-6`}>
+      <div className={`${card} mt-6 p-5 sm:p-6`}>
         <h2 className="text-title text-fg">Distance Scorebug</h2>
         <p className="mt-2 text-body text-fg-secondary">
-          Generate a video with live distance tracking and player annotations overlaid on the footage.
+          Generate distance tracking with a modern broadcast score bar. The results page uses an interactive overlay on the
+          source video; a burned-in MP4 export is produced for sharing.
         </p>
-        
-        {playerOptions.length > 0 && (
-          <div className="mt-4">
-            <label htmlFor="player-select" className="block text-sm font-medium text-fg mb-2">
-              Select Player (optional)
-            </label>
-            <select
-              id="player-select"
-              value={selectedPlayer}
-              onChange={(e) => setSelectedPlayer(e.target.value)}
-              className="w-full max-w-xs rounded-md border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-fg"
-            >
-              <option value="">Longest-tracked player (default)</option>
-              {playerOptions.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-        
-        <button
-          type="button"
-          onClick={() => handleGenerate(false)}
-          className={`${btn.primary} mt-4`}
-        >
+        {playerSelect('player-select')}
+        <button type="button" onClick={() => handleGenerate(false)} className={`${btn.primary} mt-4`}>
           Generate Distance Scorebug
         </button>
       </div>
@@ -210,11 +227,11 @@ function ScorebugSection({ videoId, stats }) {
 
   if (generating) {
     return (
-      <div className={`${card} p-5 sm:p-6 mt-6`}>
+      <div className={`${card} mt-6 p-5 sm:p-6`}>
         <h2 className="text-title text-fg">Distance Scorebug</h2>
         <div className="mt-4 flex items-center gap-3">
-          <div className="h-5 w-5 animate-spin rounded-full border-2 border-slate-700 border-t-blue-500"></div>
-          <p className="text-body text-fg-secondary">Generating scorebug video... This may take 1-2 minutes.</p>
+          <div className="h-5 w-5 animate-spin rounded-full border-2 border-slate-700 border-t-blue-500" />
+          <p className="text-body text-fg-secondary">Generating scorebug video… This may take 1–2 minutes.</p>
         </div>
       </div>
     );
@@ -222,38 +239,13 @@ function ScorebugSection({ videoId, stats }) {
 
   if (error) {
     return (
-      <div className={`${card} p-5 sm:p-6 mt-6`}>
+      <div className={`${card} mt-6 p-5 sm:p-6`}>
         <h2 className="text-title text-fg">Distance Scorebug</h2>
         <ErrorBanner className="mt-2" title="Failed to generate">
           {error}
         </ErrorBanner>
-        
-        {playerOptions.length > 0 && (
-          <div className="mt-4">
-            <label htmlFor="player-select-retry" className="block text-sm font-medium text-fg mb-2">
-              Select Player (optional)
-            </label>
-            <select
-              id="player-select-retry"
-              value={selectedPlayer}
-              onChange={(e) => setSelectedPlayer(e.target.value)}
-              className="w-full max-w-xs rounded-md border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-fg"
-            >
-              <option value="">Longest-tracked player (default)</option>
-              {playerOptions.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-        
-        <button
-          type="button"
-          onClick={() => handleGenerate(false)}
-          className={`${btn.secondary} mt-4`}
-        >
+        {playerSelect('player-select-retry')}
+        <button type="button" onClick={() => handleGenerate(false)} className={`${btn.secondary} mt-4`}>
           Retry
         </button>
       </div>
@@ -261,38 +253,48 @@ function ScorebugSection({ videoId, stats }) {
   }
 
   if (scorebugUrl && scorebugMeta) {
-    // Format distance with appropriate units
     const distanceM = scorebugMeta.final_distance_m || 0;
-    const distanceText = distanceM < 1000 
-      ? `${distanceM.toFixed(1)} m`
-      : `${(distanceM / 1000).toFixed(2)} km`;
-    const estimatedNote = scorebugMeta.estimated ? ' (estimated - no calibration)' : '';
-    
+    const distanceText = distanceM < 1000 ? `${distanceM.toFixed(1)} m` : `${(distanceM / 1000).toFixed(2)} km`;
+    const estimatedNote = scorebugMeta.estimated ? ' (estimated — no calibration)' : '';
+    const targetLabel = scorebugMeta.target_player ?? scorebugMeta.target_track_id ?? '—';
+
     return (
-      <div className={`${card} p-5 sm:p-6 mt-6`}>
-        <div className="flex items-center justify-between">
+      <div className={`${card} mt-6 p-5 sm:p-6`}>
+        <div className="flex items-center justify-between gap-3">
           <h2 className="text-title text-fg">Distance Scorebug</h2>
-          <button
-            type="button"
-            onClick={() => handleGenerate(true)}
-            className={`${btn.secondary} text-sm`}
-          >
+          <button type="button" onClick={() => handleGenerate(true)} className={`${btn.secondary} text-sm`}>
             Regenerate
           </button>
         </div>
         <p className="mt-2 text-body text-fg-secondary">
-          Player {scorebugMeta.target_player} - Final distance: {distanceText}{estimatedNote}
+          Player {targetLabel} — Final distance: {distanceText}
+          {estimatedNote}
         </p>
-        <div className="mt-4">
-          <video
-            controls
-            className="w-full rounded-lg"
-            src={scorebugUrl}
-            style={{ maxHeight: '600px' }}
-          >
-            Your browser does not support the video tag.
-          </video>
-        </div>
+
+        {sourceUrl ? (
+          <div className="mt-4">
+            <InteractiveScorebug
+              sourceUrl={sourceUrl}
+              telemetry={telemetry}
+              matchInfo={matchInfo}
+              scorebugMeta={scorebugMeta}
+              burnedInUrl={scorebugUrl}
+              onSaveMatchInfo={async (next) => {
+                const saved = await putMatchInfo(videoId, next);
+                setMatchInfo(saved);
+              }}
+            />
+          </div>
+        ) : (
+          <div className="mt-4">
+            <p className="mb-2 text-caption text-fg-muted">
+              Source video unavailable — showing burned-in export only.
+            </p>
+            <video controls className="w-full rounded-lg" src={scorebugUrl} style={{ maxHeight: '600px' }}>
+              Your browser does not support the video tag.
+            </video>
+          </div>
+        )}
       </div>
     );
   }
@@ -490,7 +492,7 @@ export default function VideoResults() {
       />
       {!sample && !isDemo && video && video.status === 'done' && (
         <div className={container}>
-          <ScorebugSection videoId={video.id} stats={stats} />
+          <ScorebugSection videoId={video.id} stats={stats} video={video} />
         </div>
       )}
     </>
