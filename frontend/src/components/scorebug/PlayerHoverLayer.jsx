@@ -54,7 +54,10 @@ export default function PlayerHoverLayer({
 
   useEffect(() => {
     const onKey = (e) => {
-      if (e.key === 'Escape') setPinnedId(null);
+      if (e.key === 'Escape') {
+        setPinnedId(null);
+        setHoverId(null);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
