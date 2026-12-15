@@ -47,6 +47,15 @@ class TestNormalizeMatchInfo(unittest.TestCase):
         self.assertEqual(normalize_match_info({"period": "2"})["period"], "2H")
         self.assertEqual(normalize_match_info({"period": "1st"})["period"], "1H")
 
+    def test_home_name_away_name_aliases(self):
+        info = normalize_match_info({"home_name": "arsenal", "away_name": "city"})
+        self.assertEqual(info["home_short"], "ARSE")
+        self.assertEqual(info["away_short"], "CITY")
+        # Explicit *_short wins over *_name
+        info2 = normalize_match_info({"home_short": "FCB", "home_name": "XXXX", "away_name": "RMA"})
+        self.assertEqual(info2["home_short"], "FCB")
+        self.assertEqual(info2["away_short"], "RMA")
+
 
 class TestWriteTelemetryJson(unittest.TestCase):
     def test_compact_and_filters_short_tracks(self):

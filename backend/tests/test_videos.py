@@ -449,6 +449,16 @@ def test_match_info_get_put_and_telemetry(client, alice, tmp_root):
     g2 = client.get(f"/api/videos/{video_id}/match-info", headers=alice)
     assert g2.json() == body
 
+    # home_name / away_name aliases accepted
+    alias = client.put(
+        f"/api/videos/{video_id}/match-info",
+        headers=alice,
+        json={"home_name": "livi", "away_name": "celt", "period": "1H"},
+    )
+    assert alias.status_code == 200
+    assert alias.json()["home_short"] == "LIVI"
+    assert alias.json()["away_short"] == "CELT"
+
     bad = client.put(
         f"/api/videos/{video_id}/match-info",
         headers=alice,

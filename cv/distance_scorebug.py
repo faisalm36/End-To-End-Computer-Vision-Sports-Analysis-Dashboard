@@ -45,15 +45,29 @@ def format_match_clock(offset_s: float, video_time_s: float) -> str:
     return f"{total // 60:02d}:{total % 60:02d}"
 
 
+def _short_name(value: Any, fallback: str) -> str:
+    text = str(value).strip().upper()[:4] if value is not None else ""
+    return text or fallback
+
+
 def normalize_match_info(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Merge user match-info with sane defaults; clamp short names to 4 chars."""
+    """Merge user match-info with sane defaults; clamp short names to 4 chars.
+
+    Accepts both ``home_short``/``away_short`` and ``home_name``/``away_name``
+    (aliases). Canonical keys in the returned dict are always ``*_short``.
+    """
     info = dict(DEFAULT_MATCH_INFO)
     if not raw:
         return info
-    if "home_short" in raw and raw["home_short"] is not None:
-        info["home_short"] = str(raw["home_short"]).strip().upper()[:4] or "HOME"
-    if "away_short" in raw and raw["away_short"] is not None:
-        info["away_short"] = str(raw["away_short"]).strip().upper()[:4] or "AWAY"
+    # Prefer explicit *_short; fall back to *_name aliases used by some clients.
+    if raw.get("home_short") is not None:
+        info["home_short"] = _short_name(raw["home_short"], "HOME")
+    elif raw.get("home_name") is not None:
+        info["home_short"] = _short_name(raw["home_name"], "HOME")
+    if raw.get("away_short") is not None:
+        info["away_short"] = _short_name(raw["away_short"], "AWAY")
+    elif raw.get("away_name") is not None:
+        info["away_short"] = _short_name(raw["away_name"], "AWAY")
     for key in ("home_color", "away_color"):
         if raw.get(key):
             color = str(raw[key]).strip()
@@ -424,24 +438,29 @@ class ScorebugRenderer:
         self.match_info = normalize_match_info(match_info)
 
         # Scale from frame width (reference: 1920 px HD broadcast).
+        # Fonts ~1.3x prior size so chips stay legible at 1280 px and 3456 px.
         base_width = 1920.0
         self.s = max(0.55, (video_width / base_width) * float(scale_factor))
 
-        self.bar_h = max(36, int(52 * self.s))
+        # ~5–5.5% of frame height at broadcast sizes; floor keeps period+clock
+        # stack readable at 1280×720 (5% alone is only ~36 px).
+        self.bar_h = max(int(round(0.055 * video_height)), int(78 * self.s))
         self.bar_margin = max(8, int(14 * self.s))
-        self.chip_gap = max(4, int(8 * self.s))
-        self.chip_pad_x = max(8, int(14 * self.s))
-        self.chip_radius = max(4, int(6 * self.s))
-        self.score_box_w = max(28, int(40 * self.s))
-        self.swatch = max(8, int(12 * self.s))
+        self.chip_gap = max(6, int(10 * self.s))
+        self.chip_pad_x = max(10, int(16 * self.s))
+        self.chip_radius = max(5, int(7 * self.s))
+        self.score_box_w = max(40, int(52 * self.s))
+        self.swatch = max(10, int(14 * self.s))
 
-        self._font_team = self._load_font("Inter-SemiBold.ttf", max(14, int(20 * self.s)))
-        self._font_score = self._load_font("Inter-Bold.ttf", max(18, int(26 * self.s)))
-        self._font_clock = self._load_font("Inter-Bold.ttf", max(18, int(28 * self.s)))
-        self._font_period = self._load_font("Inter-Medium.ttf", max(12, int(16 * self.s)))
-        self._font_telem_num = self._load_font("Inter-Bold.ttf", max(22, int(34 * self.s)))
-        self._font_telem_unit = self._load_font("Inter-Regular.ttf", max(11, int(14 * self.s)))
-        self._font_telem_label = self._load_font("Inter-Medium.ttf", max(11, int(13 * self.s)))
+        self._font_team = self._load_font("Inter-SemiBold.ttf", max(16, int(26 * self.s)))
+        self._font_score = self._load_font("Inter-Bold.ttf", max(20, int(32 * self.s)))
+        self._font_clock = self._load_font("Inter-Bold.ttf", max(24, int(40 * self.s)))
+        self._font_period = self._load_font("Inter-SemiBold.ttf", max(13, int(18 * self.s)))
+        # Telemetry ~1.2x prior size
+        self._font_telem_num = self._load_font("Inter-Bold.ttf", max(26, int(40 * self.s)))
+        self._font_telem_unit = self._load_font("Inter-Regular.ttf", max(13, int(17 * self.s)))
+        self._font_telem_label = self._load_font("Inter-Medium.ttf", max(12, int(15 * self.s)))
+        self._font_telem_est = self._load_font("Inter-Medium.ttf", max(10, int(12 * self.s)))
 
         # Legacy fields referenced by older tests / callers
         self.effective_scale = self.s
@@ -489,10 +508,11 @@ class ScorebugRenderer:
         draw = ImageDraw.Draw(overlay)
 
         if show_bar:
-            self._draw_match_bar(draw, info, video_time_s)
+            self._draw_match_bar(overlay, draw, info, video_time_s)
 
         if show_telemetry:
             self._draw_telemetry_card(
+                overlay,
                 draw,
                 player_label=player_label,
                 distance_m=distance_m,
@@ -520,8 +540,60 @@ class ScorebugRenderer:
     ) -> None:
         draw.rounded_rectangle(xy, radius=radius, fill=fill, outline=outline, width=width)
 
+    def _paste_gradient_chip(
+        self,
+        overlay: "Image.Image",
+        xy: Tuple[int, int, int, int],
+        radius: int,
+        *,
+        top_rgba: Tuple[int, int, int, int] = (18, 22, 28, 255),
+        bottom_rgba: Tuple[int, int, int, int] = (10, 12, 16, 255),
+        shadow: bool = True,
+    ) -> None:
+        """Solid dark chip: vertical gradient, 1px top bevel, soft drop shadow.
+
+        Chips are fully opaque so crowd/ad-board pixels never punch through text.
+        The outer bar stays translucent separately.
+        """
+        x0, y0, x1, y1 = [int(v) for v in xy]
+        cw, ch = max(1, x1 - x0), max(1, y1 - y0)
+        if shadow:
+            sh = max(2, int(3 * self.s))
+            shadow_img = Image.new("RGBA", (cw + 6, ch + sh + 4), (0, 0, 0, 0))
+            ImageDraw.Draw(shadow_img).rounded_rectangle(
+                (2, sh, cw + 2, ch + sh),
+                radius=radius,
+                fill=(0, 0, 0, 140),
+            )
+            overlay.alpha_composite(shadow_img, (x0 - 2, y0 - 1))
+
+        chip_rgb = Image.new("RGB", (cw, ch))
+        chip_draw = ImageDraw.Draw(chip_rgb)
+        for row in range(ch):
+            t = row / max(ch - 1, 1)
+            rgb = tuple(int(round(top_rgba[i] * (1 - t) + bottom_rgba[i] * t)) for i in range(3))
+            chip_draw.line([(0, row), (cw, row)], fill=rgb)
+        # Soft top bevel (~18% white)
+        if ch > 2:
+            for x in range(radius, max(radius + 1, cw - radius)):
+                r0, g0, b0 = chip_rgb.getpixel((x, 1))
+                chip_rgb.putpixel(
+                    (x, 1),
+                    (
+                        int(r0 * 0.82 + 255 * 0.18),
+                        int(g0 * 0.82 + 255 * 0.18),
+                        int(b0 * 0.82 + 255 * 0.18),
+                    ),
+                )
+        chip = chip_rgb.convert("RGBA")
+        mask = Image.new("L", (cw, ch), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, cw - 1, ch - 1), radius=radius, fill=255)
+        chip.putalpha(mask)
+        overlay.alpha_composite(chip, (x0, y0))
+
     def _draw_match_bar(
         self,
+        overlay: "Image.Image",
         draw: "ImageDraw.ImageDraw",
         info: Dict[str, Any],
         video_time_s: float,
@@ -529,34 +601,20 @@ class ScorebugRenderer:
         w, h = self.video_width, self.video_height
         margin = self.bar_margin
         bar_h = self.bar_h
-        # Elongated single-row bar hugging the bottom with side insets.
         bar_w = w - 2 * margin
         x0 = margin
         y0 = h - margin - bar_h
         x1 = x0 + bar_w
         y1 = y0 + bar_h
-        radius = max(6, int(10 * self.s))
+        radius = max(8, int(12 * self.s))
 
-        # Soft drop shadow (subtle depth, no neon/glow).
+        # Outer bar: lighter (~0.45 alpha) so transparency still reads behind chips.
         sh = max(2, int(3 * self.s))
-        self._rounded_rect(
-            draw,
-            (x0, y0 + sh, x1, y1 + sh),
-            (0, 0, 0, 70),
-            radius,
-        )
-        # Translucent body so grass reads through.
-        self._rounded_rect(draw, (x0, y0, x1, y1), (12, 16, 22, 168), radius)
-        # Thin top bevel highlight + soft rim.
+        self._rounded_rect(draw, (x0, y0 + sh, x1, y1 + sh), (0, 0, 0, 60), radius)
+        self._rounded_rect(draw, (x0, y0, x1, y1), (16, 20, 28, 115), radius)  # ~0.45
         draw.line(
             (x0 + radius, y0 + 1, x1 - radius, y0 + 1),
-            fill=(255, 255, 255, 48),
-            width=max(1, int(1 * self.s)),
-        )
-        draw.rounded_rectangle(
-            (x0, y0, x1, y1),
-            radius=radius,
-            outline=(255, 255, 255, 36),
+            fill=(255, 255, 255, 36),
             width=max(1, int(1 * self.s)),
         )
 
@@ -567,13 +625,9 @@ class ScorebugRenderer:
         away_score = str(info["away_score"])
         period = info["period"]
 
-        # Layout: [HOME chip][score]  [CLOCK]  [score][AWAY chip]  [period]
-        # Clock is centred between the two score boxes.
-        cy = y0 + bar_h // 2
         gap = self.chip_gap
         pad = self.chip_pad_x
 
-        # Measure chips
         home_tw, home_th = self._text_size(draw, home_short, self._font_team)
         away_tw, away_th = self._text_size(draw, away_short, self._font_team)
         hs_w, hs_h = self._text_size(draw, home_score, self._font_score)
@@ -581,72 +635,104 @@ class ScorebugRenderer:
         clock_w, clock_h = self._text_size(draw, clock, self._font_clock)
         period_w, period_h = self._text_size(draw, period, self._font_period)
 
-        team_chip_h = bar_h - max(8, int(12 * self.s))
+        # Period sits above the (dominant) clock; team/score chips share clock row height.
+        period_chip_h = period_h + max(8, int(10 * self.s))
+        period_chip_w = max(period_w + pad, int(42 * self.s))
+        clock_chip_h = clock_h + max(14, int(18 * self.s))
+        clock_chip_w = max(clock_w + pad * 2, period_chip_w + pad)
+        # Team + score chips: identical height; clock stays taller (dominant).
+        team_chip_h = max(int(clock_chip_h * 0.88), clock_h + max(10, int(12 * self.s)))
         score_box_h = team_chip_h
-        score_box_w = max(self.score_box_w, hs_w + pad, as_w + pad)
+        score_box_w = max(self.score_box_w, hs_w + pad, as_w + pad, int(team_chip_h * 0.9))
         home_chip_w = self.swatch + pad // 2 + home_tw + pad
         away_chip_w = self.swatch + pad // 2 + away_tw + pad
-        clock_chip_w = clock_w + pad * 2
-        clock_chip_h = team_chip_h
-        period_chip_w = period_w + pad
 
-        # Center cluster: home_chip | home_score | clock | away_score | away_chip
+        stack_h = period_chip_h + max(2, int(3 * self.s)) + clock_chip_h
         cluster_w = (
             home_chip_w + gap + score_box_w + gap + clock_chip_w + gap
             + score_box_w + gap + away_chip_w
         )
         cx = x0 + (bar_w - cluster_w) // 2
-        chip_y = y0 + (bar_h - team_chip_h) // 2
-
-        def chip_bg(xy, fill=(255, 255, 255, 22)):
-            self._rounded_rect(draw, xy, fill, self.chip_radius)
+        stack_top = y0 + (bar_h - stack_h) // 2
+        clock_y = stack_top + period_chip_h + max(2, int(3 * self.s))
+        # Team/score chips share the clock row, vertically centred on the clock
+        chip_y = clock_y + (clock_chip_h - team_chip_h) // 2
+        clock_cy = clock_y + clock_chip_h // 2
+        team_cy = chip_y + team_chip_h // 2
+        sw_y_base = chip_y  # swatch vertical ref
 
         # Home team chip
         hx0 = cx
-        chip_bg((hx0, chip_y, hx0 + home_chip_w, chip_y + team_chip_h))
+        self._paste_gradient_chip(
+            overlay, (hx0, chip_y, hx0 + home_chip_w, chip_y + team_chip_h), self.chip_radius
+        )
         sw = self.swatch
         sw_x = hx0 + pad // 2
-        sw_y = chip_y + (team_chip_h - sw) // 2
+        sw_y = sw_y_base + (team_chip_h - sw) // 2
         draw.rounded_rectangle(
             (sw_x, sw_y, sw_x + sw, sw_y + sw),
             radius=max(2, sw // 4),
             fill=_hex_to_rgba(info["home_color"], 255),
         )
         draw.text(
-            (sw_x + sw + pad // 2, cy - home_th // 2 - 1),
+            (sw_x + sw + pad // 2, team_cy - home_th // 2 - 1),
             home_short,
             font=self._font_team,
             fill=(245, 247, 250, 255),
         )
 
-        # Home score box (own chip — never run together with away)
+        # Home score — own dark chip, same height as team chips
         sx0 = hx0 + home_chip_w + gap
-        chip_bg((sx0, chip_y, sx0 + score_box_w, chip_y + score_box_h), fill=(0, 0, 0, 90))
+        self._paste_gradient_chip(
+            overlay, (sx0, chip_y, sx0 + score_box_w, chip_y + score_box_h), self.chip_radius
+        )
         draw.text(
-            (sx0 + (score_box_w - hs_w) // 2, cy - hs_h // 2 - 1),
+            (sx0 + (score_box_w - hs_w) // 2, team_cy - hs_h // 2 - 1),
             home_score,
             font=self._font_score,
             fill=(255, 255, 255, 255),
         )
 
-        # Match clock — prominent, centred between score boxes
+        # Period chip directly above the clock (centred on clock column)
         clk_x0 = sx0 + score_box_w + gap
-        chip_bg(
-            (clk_x0, chip_y, clk_x0 + clock_chip_w, chip_y + clock_chip_h),
-            fill=(255, 255, 255, 32),
+        period_x0 = clk_x0 + (clock_chip_w - period_chip_w) // 2
+        self._paste_gradient_chip(
+            overlay,
+            (period_x0, stack_top, period_x0 + period_chip_w, stack_top + period_chip_h),
+            max(3, self.chip_radius - 1),
         )
         draw.text(
-            (clk_x0 + (clock_chip_w - clock_w) // 2, cy - clock_h // 2 - 1),
+            (
+                period_x0 + (period_chip_w - period_w) // 2,
+                stack_top + (period_chip_h - period_h) // 2 - 1,
+            ),
+            period,
+            font=self._font_period,
+            fill=(230, 234, 240, 255),
+        )
+
+        # Dominant clock chip
+        self._paste_gradient_chip(
+            overlay,
+            (clk_x0, clock_y, clk_x0 + clock_chip_w, clock_y + clock_chip_h),
+            self.chip_radius,
+            top_rgba=(22, 28, 36, 255),
+            bottom_rgba=(12, 14, 20, 255),
+        )
+        draw.text(
+            (clk_x0 + (clock_chip_w - clock_w) // 2, clock_cy - clock_h // 2 - 1),
             clock,
             font=self._font_clock,
             fill=(255, 255, 255, 255),
         )
 
-        # Away score box
+        # Away score chip
         asx0 = clk_x0 + clock_chip_w + gap
-        chip_bg((asx0, chip_y, asx0 + score_box_w, chip_y + score_box_h), fill=(0, 0, 0, 90))
+        self._paste_gradient_chip(
+            overlay, (asx0, chip_y, asx0 + score_box_w, chip_y + score_box_h), self.chip_radius
+        )
         draw.text(
-            (asx0 + (score_box_w - as_w) // 2, cy - as_h // 2 - 1),
+            (asx0 + (score_box_w - as_w) // 2, team_cy - as_h // 2 - 1),
             away_score,
             font=self._font_score,
             fill=(255, 255, 255, 255),
@@ -654,7 +740,9 @@ class ScorebugRenderer:
 
         # Away team chip
         ax0 = asx0 + score_box_w + gap
-        chip_bg((ax0, chip_y, ax0 + away_chip_w, chip_y + team_chip_h))
+        self._paste_gradient_chip(
+            overlay, (ax0, chip_y, ax0 + away_chip_w, chip_y + team_chip_h), self.chip_radius
+        )
         asw_x = ax0 + pad // 2
         draw.rounded_rectangle(
             (asw_x, sw_y, asw_x + sw, sw_y + sw),
@@ -662,27 +750,15 @@ class ScorebugRenderer:
             fill=_hex_to_rgba(info["away_color"], 255),
         )
         draw.text(
-            (asw_x + sw + pad // 2, cy - away_th // 2 - 1),
+            (asw_x + sw + pad // 2, team_cy - away_th // 2 - 1),
             away_short,
             font=self._font_team,
             fill=(245, 247, 250, 255),
         )
 
-        # Period chip (1H/2H) on the right of the bar
-        px1 = x1 - pad
-        px0 = px1 - period_chip_w
-        py0 = chip_y
-        if px0 > ax0 + away_chip_w + gap:
-            chip_bg((px0, py0, px1, py0 + team_chip_h), fill=(255, 255, 255, 18))
-            draw.text(
-                (px0 + (period_chip_w - period_w) // 2, cy - period_h // 2 - 1),
-                period,
-                font=self._font_period,
-                fill=(210, 214, 220, 255),
-            )
-
     def _draw_telemetry_card(
         self,
+        overlay: "Image.Image",
         draw: "ImageDraw.ImageDraw",
         *,
         player_label: str,
@@ -690,15 +766,13 @@ class ScorebugRenderer:
         speed_ms: Optional[float],
         bbox: Optional[Tuple[float, float, float, float]],
     ) -> None:
-        # Large sans-serif numbers, minimal labels. Separate from match bar.
+        # Large sans-serif numbers, spaced units, optional tiny 'est.' tag.
         if distance_m < 1000.0:
             dist_num = f"{distance_m:.1f}"
             dist_unit = "m"
         else:
             dist_num = f"{distance_m / 1000.0:.2f}"
             dist_unit = "km"
-        if self.estimated:
-            dist_unit = f"{dist_unit} est."
 
         if speed_ms is not None:
             speed_num = f"{speed_ms * 3.6:.1f}"
@@ -707,50 +781,47 @@ class ScorebugRenderer:
         speed_unit = "km/h"
 
         label = player_label or "Player"
-        pad_x = max(10, int(16 * self.s))
-        pad_y = max(8, int(12 * self.s))
-        gap = max(6, int(10 * self.s))
+        # ~1.2x card padding vs prior design
+        pad_x = max(16, int(22 * self.s))
+        pad_y = max(12, int(16 * self.s))
+        gap = max(10, int(14 * self.s))
+        unit_gap = max(28, int(36 * self.s))  # clear gap between number and unit
 
         dn_w, dn_h = self._text_size(draw, dist_num, self._font_telem_num)
         du_w, du_h = self._text_size(draw, dist_unit, self._font_telem_unit)
         sn_w, sn_h = self._text_size(draw, speed_num, self._font_telem_num)
         su_w, su_h = self._text_size(draw, speed_unit, self._font_telem_unit)
         lb_w, lb_h = self._text_size(draw, label, self._font_telem_label)
+        est_w, est_h = (0, 0)
+        if self.estimated:
+            est_w, est_h = self._text_size(draw, "est.", self._font_telem_est)
 
-        col1_w = max(dn_w + 4 + du_w, sn_w + 4 + su_w)
+        est_extra = (max(10, int(12 * self.s)) + est_w + max(8, int(10 * self.s))) if self.estimated else 0
+        col1_w = max(dn_w + unit_gap + du_w + est_extra, sn_w + unit_gap + su_w)
         card_w = max(col1_w, lb_w) + pad_x * 2
         row_h = max(dn_h, sn_h) + 2
-        card_h = pad_y + lb_h + gap // 2 + row_h + gap // 3 + row_h + pad_y
+        card_h = pad_y + lb_h + gap // 2 + row_h + gap // 2 + row_h + pad_y
 
-        # Anchor near player bbox (above head); fall back to upper-left inset.
         if bbox is not None:
             x1, y1, x2, y2 = bbox
             cx = (float(x1) + float(x2)) / 2.0
             card_x = int(cx - card_w / 2)
-            card_y = int(float(y1) - card_h - max(8, int(12 * self.s)))
+            card_y = int(float(y1) - card_h - max(10, int(14 * self.s)))
         else:
             card_x = self.bar_margin
             card_y = self.bar_margin
 
-        # Clamp inside frame (above the match bar).
         max_y = self.video_height - self.bar_margin - self.bar_h - card_h - 4
         card_x = max(4, min(card_x, self.video_width - card_w - 4))
         card_y = max(4, min(card_y, max(4, max_y)))
 
-        radius = max(8, int(14 * self.s))
-        self._rounded_rect(
-            draw,
+        radius = max(10, int(16 * self.s))
+        self._paste_gradient_chip(
+            overlay,
             (card_x, card_y, card_x + card_w, card_y + card_h),
-            (10, 14, 20, 175),
             radius,
-            outline=(255, 255, 255, 40),
-            width=max(1, int(1 * self.s)),
-        )
-        # Thin top highlight
-        draw.line(
-            (card_x + radius, card_y + 1, card_x + card_w - radius, card_y + 1),
-            fill=(255, 255, 255, 50),
-            width=max(1, int(1 * self.s)),
+            top_rgba=(16, 20, 28, 220),
+            bottom_rgba=(10, 14, 20, 210),
         )
 
         tx = card_x + pad_x
@@ -758,21 +829,54 @@ class ScorebugRenderer:
         draw.text((tx, ty), label, font=self._font_telem_label, fill=(190, 196, 205, 255))
         ty += lb_h + gap // 2
 
-        draw.text((tx, ty), dist_num, font=self._font_telem_num, fill=(255, 255, 255, 255))
-        draw.text(
-            (tx + dn_w + 4, ty + dn_h - du_h - 2),
-            dist_unit,
-            font=self._font_telem_unit,
-            fill=(180, 186, 196, 255),
-        )
-        ty += row_h + gap // 3
-        draw.text((tx, ty), speed_num, font=self._font_telem_num, fill=(255, 255, 255, 255))
-        draw.text(
-            (tx + sn_w + 4, ty + sn_h - su_h - 2),
-            speed_unit,
-            font=self._font_telem_unit,
-            fill=(180, 186, 196, 255),
-        )
+        # Distance row: number + spaced unit on a shared baseline + optional est. tag
+        baseline_y = ty + dn_h
+        try:
+            draw.text((tx, baseline_y), dist_num, font=self._font_telem_num, fill=(255, 255, 255, 255), anchor="ls")
+            unit_x = tx + dn_w + unit_gap
+            draw.text((unit_x, baseline_y), dist_unit, font=self._font_telem_unit, fill=(180, 186, 196, 255), anchor="ls")
+        except TypeError:
+            draw.text((tx, ty), dist_num, font=self._font_telem_num, fill=(255, 255, 255, 255))
+            unit_x = tx + dn_w + unit_gap
+            draw.text((unit_x, baseline_y - du_h), dist_unit, font=self._font_telem_unit, fill=(180, 186, 196, 255))
+        if self.estimated:
+            tag_gap = max(10, int(12 * self.s))
+            tag_x = unit_x + du_w + tag_gap
+            tag_pad = max(4, int(5 * self.s))
+            tag_top = baseline_y - est_h - tag_pad
+            self._paste_gradient_chip(
+                overlay,
+                (tag_x, tag_top, tag_x + est_w + tag_pad * 2, baseline_y + tag_pad // 2),
+                max(2, int(3 * self.s)),
+                top_rgba=(40, 48, 58, 255),
+                bottom_rgba=(28, 34, 42, 255),
+                shadow=False,
+            )
+            try:
+                draw.text(
+                    (tag_x + tag_pad, baseline_y - tag_pad // 4),
+                    "est.",
+                    font=self._font_telem_est,
+                    fill=(200, 206, 214, 255),
+                    anchor="ls",
+                )
+            except TypeError:
+                draw.text((tag_x + tag_pad, tag_top + tag_pad // 2), "est.", font=self._font_telem_est, fill=(200, 206, 214, 255))
+
+        ty += row_h + gap // 2
+        baseline_y = ty + sn_h
+        try:
+            draw.text((tx, baseline_y), speed_num, font=self._font_telem_num, fill=(255, 255, 255, 255), anchor="ls")
+            draw.text(
+                (tx + sn_w + unit_gap, baseline_y),
+                speed_unit,
+                font=self._font_telem_unit,
+                fill=(180, 186, 196, 255),
+                anchor="ls",
+            )
+        except TypeError:
+            draw.text((tx, ty), speed_num, font=self._font_telem_num, fill=(255, 255, 255, 255))
+            draw.text((tx + sn_w + unit_gap, baseline_y - su_h), speed_unit, font=self._font_telem_unit, fill=(180, 186, 196, 255))
 
 
 def select_target_player(

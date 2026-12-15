@@ -751,10 +751,19 @@ def _normalize_match_info_payload(raw: Optional[dict]) -> dict:
     if not isinstance(raw, dict):
         return info
 
+    def _short(val, fallback):
+        text = str(val).strip().upper()[:4] if val is not None else ""
+        return text or fallback
+
+    # Accept home_short/away_short or home_name/away_name aliases
     if raw.get("home_short") is not None:
-        info["home_short"] = str(raw["home_short"]).strip().upper()[:4] or "HOME"
+        info["home_short"] = _short(raw["home_short"], "HOME")
+    elif raw.get("home_name") is not None:
+        info["home_short"] = _short(raw["home_name"], "HOME")
     if raw.get("away_short") is not None:
-        info["away_short"] = str(raw["away_short"]).strip().upper()[:4] or "AWAY"
+        info["away_short"] = _short(raw["away_short"], "AWAY")
+    elif raw.get("away_name") is not None:
+        info["away_short"] = _short(raw["away_name"], "AWAY")
 
     for key in ("home_color", "away_color"):
         if raw.get(key):

@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import TelemetryCard from './TelemetryCard';
 
-const CARD_W = 128;
-const CARD_H = 88;
+const CARD_W = 168; // ~1.2x+ for spaced units / est. tag
+const CARD_H = 112;
 
 /** Build frame → players index from compact telemetry JSON. */
 export function indexTelemetry(telemetry) {

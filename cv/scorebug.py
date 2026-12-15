@@ -107,7 +107,14 @@ def main():
         '--match-info',
         type=str,
         default=None,
-        help='Path to match-info.json (teams, scores, period, clock offset) for the burned-in bar'
+        help=(
+            "Path to match-info.json for the burned-in bar. Schema: "
+            "{home_short|home_name, away_short|away_name (max 4 chars), "
+            "home_color, away_color (#RRGGBB), home_score, away_score, "
+            "period (1H|2H|ET|PEN), clock_offset_s}. "
+            "Defaults: HOME/AWAY, #1d4ed8/#dc2626, 0-0, 1H, offset 0. "
+            "Clock = clock_offset_s + video time (MM:SS)."
+        ),
     )
     
     args = parser.parse_args()
