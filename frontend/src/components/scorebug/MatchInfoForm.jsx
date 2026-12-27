@@ -4,7 +4,7 @@ import { btn, focusRing } from '../classes';
 const PERIODS = ['1H', '2H', 'ET', 'PEN'];
 
 /**
- * Compact editor for match-info.json fields used by the live score bar.
+ * Compact editor for match-info.json fields used by the burned-in scorebug bar.
  */
 export default function MatchInfoForm({ value, onSave, saving = false }) {
   const [draft, setDraft] = useState(value);

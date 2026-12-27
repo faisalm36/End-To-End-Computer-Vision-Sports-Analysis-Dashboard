@@ -15,17 +15,15 @@ import {
   generateScorebug,
   getScorebugVideoUrl,
   getScorebugMetadata,
-  getScorebugTelemetry,
   getMatchInfo,
   putMatchInfo,
-  videoSourceSrc,
 } from '../lib/api';
 import { formatDate, formatDuration, matchOf, videoTitle } from '../lib/format';
 import { VIDEO_TYPES } from '../lib/api';
 import { addEtaSample } from '../lib/progressSteps';
 import { SAMPLE_PLAYERS, SAMPLE_VIDEOS } from '../lib/sampleData';
 import { useTagIndex } from '../lib/useTagIndex';
-import InteractiveScorebug from '../components/scorebug/InteractiveScorebug';
+import MatchInfoForm from '../components/scorebug/MatchInfoForm';
 
 const POLL_MS = 2000;
 
@@ -79,16 +77,14 @@ function VideoMetaChips({ video }) {
 
 const backLink = `rounded text-body text-fg-muted hover:text-fg ${focusRing}`;
 
-function ScorebugSection({ videoId, stats, video }) {
+function ScorebugSection({ videoId, stats }) {
   const [scorebugUrl, setScorebugUrl] = useState(null);
   const [scorebugMeta, setScorebugMeta] = useState(null);
-  const [telemetry, setTelemetry] = useState(null);
   const [matchInfo, setMatchInfo] = useState(null);
+  const [savingMatchInfo, setSavingMatchInfo] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState(null);
   const [selectedPlayer, setSelectedPlayer] = useState('');
-
-  const sourceUrl = videoSourceSrc(video);
 
   // Build player options from stats
   const playerOptions = stats
@@ -107,23 +103,15 @@ function ScorebugSection({ videoId, stats, video }) {
       .catch(() => setMatchInfo(null));
   }, [videoId]);
 
-  const loadTelemetry = () =>
-    getScorebugTelemetry(videoId)
-      .then(setTelemetry)
-      .catch(() => setTelemetry(null));
-
   const checkScorebugExists = () => {
     getScorebugMetadata(videoId)
       .then((meta) => {
         setScorebugMeta(meta);
-        const url = getScorebugVideoUrl(videoId, meta);
-        setScorebugUrl(url);
-        loadTelemetry();
+        setScorebugUrl(getScorebugVideoUrl(videoId, meta));
       })
       .catch(() => {
         setScorebugMeta(null);
         setScorebugUrl(null);
-        setTelemetry(null);
       });
   };
 
@@ -134,7 +122,6 @@ function ScorebugSection({ videoId, stats, video }) {
     if (regenerate) {
       setScorebugUrl(null);
       setScorebugMeta(null);
-      setTelemetry(null);
     }
 
     try {
@@ -173,7 +160,6 @@ function ScorebugSection({ videoId, stats, video }) {
             clearInterval(pollInterval);
             setScorebugMeta(meta);
             setScorebugUrl(getScorebugVideoUrl(videoId, meta));
-            loadTelemetry();
             setGenerating(false);
           })
           .catch(() => {
@@ -184,6 +170,16 @@ function ScorebugSection({ videoId, stats, video }) {
       const errorMsg = err?.data?.detail || err?.message || 'Failed to generate scorebug';
       setError(errorMsg);
       setGenerating(false);
+    }
+  };
+
+  const saveMatchInfo = async (next) => {
+    setSavingMatchInfo(true);
+    try {
+      const saved = await putMatchInfo(videoId, next);
+      setMatchInfo(saved);
+    } finally {
+      setSavingMatchInfo(false);
     }
   };
 
@@ -214,8 +210,7 @@ function ScorebugSection({ videoId, stats, video }) {
       <div className={`${card} mt-6 p-5 sm:p-6`}>
         <h2 className="text-title text-fg">Distance Scorebug</h2>
         <p className="mt-2 text-body text-fg-secondary">
-          Generate distance tracking with a modern broadcast score bar. The results page uses an interactive overlay on the
-          source video; a burned-in MP4 export is produced for sharing.
+          Generate a video with live distance tracking and a broadcast score bar burned into the footage.
         </p>
         {playerSelect('player-select')}
         <button type="button" onClick={() => handleGenerate(false)} className={`${btn.primary} mt-4`}>
@@ -271,30 +266,21 @@ function ScorebugSection({ videoId, stats, video }) {
           {estimatedNote}
         </p>
 
-        {sourceUrl ? (
-          <div className="mt-4">
-            <InteractiveScorebug
-              sourceUrl={sourceUrl}
-              telemetry={telemetry}
-              matchInfo={matchInfo}
-              scorebugMeta={scorebugMeta}
-              burnedInUrl={scorebugUrl}
-              onSaveMatchInfo={async (next) => {
-                const saved = await putMatchInfo(videoId, next);
-                setMatchInfo(saved);
-              }}
-            />
-          </div>
-        ) : (
-          <div className="mt-4">
-            <p className="mb-2 text-caption text-fg-muted">
-              Source video unavailable — showing burned-in export only.
-            </p>
-            <video controls className="w-full rounded-lg" src={scorebugUrl} style={{ maxHeight: '600px' }}>
-              Your browser does not support the video tag.
-            </video>
-          </div>
+        <div className="mt-4">
+          <video controls className="w-full rounded-lg" src={scorebugUrl} style={{ maxHeight: '600px' }}>
+            Your browser does not support the video tag.
+          </video>
+        </div>
+
+        {scorebugUrl && (
+          <p className="mt-2">
+            <a href={scorebugUrl} download className="text-caption text-fg-secondary underline hover:text-fg">
+              Download scorebug MP4
+            </a>
+          </p>
         )}
+
+        <MatchInfoForm value={matchInfo} onSave={saveMatchInfo} saving={savingMatchInfo} />
       </div>
     );
   }
@@ -492,7 +478,7 @@ export default function VideoResults() {
       />
       {!sample && !isDemo && video && video.status === 'done' && (
         <div className={container}>
-          <ScorebugSection videoId={video.id} stats={stats} video={video} />
+          <ScorebugSection videoId={video.id} stats={stats} />
         </div>
       )}
     </>
