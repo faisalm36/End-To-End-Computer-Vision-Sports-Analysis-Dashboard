@@ -14,6 +14,8 @@ from typing import Dict, List, Optional, Tuple
 from pathlib import Path
 from dataclasses import dataclass
 
+from cv.spotlight import compare_jersey_histograms, proximity_score, reacquisition_score
+
 
 @dataclass
 class TargetSpec:
@@ -24,6 +26,7 @@ class TargetSpec:
     target_point: Optional[Tuple[float, float]] = None  # x, y
     target_jersey: Optional[int] = None
     target_team: Optional[int] = None  # 0 or 1
+    player_name: Optional[str] = None  # optional display name for spotlight label
     
     def to_dict(self) -> Dict:
         """Serialize to dict for JSON output."""
@@ -32,7 +35,8 @@ class TargetSpec:
             'target_bbox': list(self.target_bbox) if self.target_bbox else None,
             'target_point': list(self.target_point) if self.target_point else None,
             'target_jersey': self.target_jersey,
-            'target_team': self.target_team
+            'target_team': self.target_team,
+            'player_name': self.player_name,
         }
     
     @staticmethod
@@ -43,7 +47,8 @@ class TargetSpec:
             target_bbox=tuple(data['target_bbox']) if data.get('target_bbox') else None,
             target_point=tuple(data['target_point']) if data.get('target_point') else None,
             target_jersey=data.get('target_jersey'),
-            target_team=data.get('target_team')
+            target_team=data.get('target_team'),
+            player_name=data.get('player_name'),
         )
 
 
@@ -58,6 +63,8 @@ class TargetTracker:
         color_similarity_threshold: float = 0.6,
         motion_gate_multiplier: float = 1.5,  # Allow 1.5x max speed for occlusion gaps
         occlusion_max_frames: int = 30,  # Max frames to mark as occluded before lost
+        jersey_hist_threshold: float = 0.55,  # Proximity + jersey-colour re-lock
+        reacq_min_score: float = 0.45,
     ):
         """Initialize target tracker.
         
@@ -68,6 +75,8 @@ class TargetTracker:
             color_similarity_threshold: Color similarity threshold (simpler metric)
             motion_gate_multiplier: Motion gate multiplier for gaps
             occlusion_max_frames: Max frames in occlusion before marking lost
+            jersey_hist_threshold: Min jersey-hist similarity for colour re-lock
+            reacq_min_score: Min combined proximity+colour score to re-acquire
         """
         self.max_speed_ms = max_speed_ms
         self.fps = fps
@@ -75,6 +84,8 @@ class TargetTracker:
         self.color_similarity_threshold = color_similarity_threshold
         self.motion_gate_multiplier = motion_gate_multiplier
         self.occlusion_max_frames = occlusion_max_frames
+        self.jersey_hist_threshold = jersey_hist_threshold
+        self.reacq_min_score = reacq_min_score
         
         # Target state
         self.target_player_uid: Optional[int] = None
@@ -82,6 +93,7 @@ class TargetTracker:
         self.target_team: Optional[int] = None
         self.target_jersey: Optional[int] = None
         self.target_appearance: Optional[np.ndarray] = None  # Median appearance
+        self.target_jersey_hist: Optional[np.ndarray] = None  # HSV jersey histogram
         self.target_spec: Optional[TargetSpec] = None
         
         # Tracking state
@@ -104,6 +116,7 @@ class TargetTracker:
         team_map: Optional[Dict[int, int]] = None,  # track_id -> team
         jersey_map: Optional[Dict[int, int]] = None,  # track_id -> jersey
         appearance_map: Optional[Dict[int, np.ndarray]] = None,  # track_id -> appearance
+        jersey_hist_map: Optional[Dict[int, np.ndarray]] = None,  # track_id -> jersey HSV hist
     ) -> Tuple[bool, Optional[str]]:
         """Resolve target specification to a player_uid.
         
@@ -114,6 +127,7 @@ class TargetTracker:
             team_map: Mapping from track_id to team
             jersey_map: Mapping from track_id to jersey number
             appearance_map: Mapping from track_id to appearance vector
+            jersey_hist_map: Mapping from track_id to jersey colour histogram
         
         Returns:
             Tuple of (success, error_message)
@@ -122,15 +136,21 @@ class TargetTracker:
         
         # Method 1: Frame + bbox/point
         if spec.target_frame is not None and (spec.target_bbox or spec.target_point):
-            return self._resolve_by_frame_location(
+            ok, err = self._resolve_by_frame_location(
                 spec, detections, player_uid_map, team_map, jersey_map, appearance_map
             )
+            if ok and jersey_hist_map and self.target_track_ids:
+                self.target_jersey_hist = jersey_hist_map.get(self.target_track_ids[0])
+            return ok, err
         
         # Method 2: Jersey number (+ optional team)
         if spec.target_jersey is not None:
-            return self._resolve_by_jersey(
+            ok, err = self._resolve_by_jersey(
                 spec, player_uid_map, jersey_map, team_map, appearance_map
             )
+            if ok and jersey_hist_map and self.target_track_ids:
+                self.target_jersey_hist = jersey_hist_map.get(self.target_track_ids[0])
+            return ok, err
         
         return False, "No valid target specification provided"
     
@@ -266,6 +286,7 @@ class TargetTracker:
         team_map: Optional[Dict[int, int]] = None,
         jersey_map: Optional[Dict[int, int]] = None,
         appearance_map: Optional[Dict[int, np.ndarray]] = None,
+        jersey_hist_map: Optional[Dict[int, np.ndarray]] = None,
     ) -> List[Dict]:
         """Track target through all frames with re-acquisition.
         
@@ -275,6 +296,7 @@ class TargetTracker:
             team_map: track_id -> team
             jersey_map: track_id -> jersey
             appearance_map: track_id -> appearance vector
+            jersey_hist_map: track_id -> jersey HSV histogram (lightweight re-lock)
         
         Returns:
             List of frame-by-frame target tracking results
@@ -305,7 +327,7 @@ class TargetTracker:
             
             # Look for target in current detections
             target_det = self._find_target_in_frame(
-                frame_dets, team_map, jersey_map, appearance_map
+                frame_dets, team_map, jersey_map, appearance_map, jersey_hist_map
             )
             
             # Motion gate: a box that jumps further than a player can run (relative to box height) is an
@@ -348,6 +370,17 @@ class TargetTracker:
                 # Add track_id to target if new
                 if track_id not in self.target_track_ids:
                     self.target_track_ids.append(track_id)
+
+                # Refresh jersey histogram when available (EMA-ish replace)
+                if jersey_hist_map and track_id in jersey_hist_map:
+                    hist = jersey_hist_map[track_id]
+                    if self.target_jersey_hist is None:
+                        self.target_jersey_hist = hist
+                    else:
+                        self.target_jersey_hist = 0.85 * self.target_jersey_hist + 0.15 * hist
+                        s = float(self.target_jersey_hist.sum())
+                        if s > 0:
+                            self.target_jersey_hist = self.target_jersey_hist / s
                 
                 target_frames.append({
                     'frame': frame_idx,
@@ -403,13 +436,15 @@ class TargetTracker:
         team_map: Optional[Dict[int, int]],
         jersey_map: Optional[Dict[int, int]],
         appearance_map: Optional[Dict[int, np.ndarray]],
+        jersey_hist_map: Optional[Dict[int, np.ndarray]] = None,
     ) -> Optional[Dict]:
         """Find target player in frame detections.
         
         Uses multiple gates in priority order:
         1. Track ID match (already part of target)
         2. Jersey + team match
-        3. Appearance similarity + team + motion gate
+        3. Lightweight proximity + jersey colour histogram re-lock
+        4. Appearance similarity + team + motion gate
         
         Returns:
             Matched detection or None
@@ -436,8 +471,40 @@ class TargetTracker:
                         # Check motion gate
                         if self._passes_motion_gate(det):
                             return det
+
+        # Gate 3: Proximity + jersey colour histogram (lightweight Trace-style re-acq)
+        if self.target_jersey_hist is not None or self.last_known_bbox is not None:
+            scored = []
+            for det in frame_detections:
+                track_id = det['track_id']
+                team = team_map.get(track_id) if team_map else det.get('team')
+                if self.target_team is not None and team is not None and team != self.target_team:
+                    continue
+                if not self._passes_motion_gate(det):
+                    continue
+                bbox = (det['bbox_x1'], det['bbox_y1'], det['bbox_x2'], det['bbox_y2'])
+                cand_hist = None
+                if jersey_hist_map:
+                    cand_hist = jersey_hist_map.get(track_id)
+                if cand_hist is None and det.get('jersey_hist') is not None:
+                    cand_hist = det['jersey_hist']
+                score = reacquisition_score(
+                    bbox, self.last_known_bbox, cand_hist, self.target_jersey_hist
+                )
+                # Require either decent colour match or strong proximity when hist missing
+                color_ok = (
+                    compare_jersey_histograms(cand_hist, self.target_jersey_hist)
+                    >= self.jersey_hist_threshold
+                    if (cand_hist is not None and self.target_jersey_hist is not None)
+                    else proximity_score(bbox, self.last_known_bbox) >= 0.55
+                )
+                if color_ok and score >= self.reacq_min_score:
+                    scored.append((det, score))
+            if scored:
+                scored.sort(key=lambda x: x[1], reverse=True)
+                return scored[0][0]
         
-        # Gate 3: Appearance + team + motion
+        # Gate 4: Appearance + team + motion
         if self.target_appearance is not None and appearance_map:
             candidates = []
             

@@ -92,6 +92,7 @@ export function normalizeTrack(raw) {
     source: t.source === 'stub' || t.source === 'real' ? t.source : null,
     summary: normalizeSummary(t.summary),
     stats: t.stats && typeof t.stats === 'object' ? t.stats : null,
+    options: t.options && typeof t.options === 'object' ? t.options : null,
     warnings: Array.isArray(t.warnings) ? t.warnings.map(String) : [],
     created_at: t.created_at || null,
     updated_at: t.updated_at || null,

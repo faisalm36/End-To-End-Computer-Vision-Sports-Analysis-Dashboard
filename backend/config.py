@@ -45,7 +45,7 @@ class Settings(BaseSettings):
     # Empty = same interpreter as the backend.
     CV_PYTHON: str = ""
     CV_DEVICE: str = "auto"                 # auto | cuda | mps | cpu
-    CV_MODEL: str = ""                      # empty = pipeline default (yolov8x.pt)
+    CV_MODEL: str = ""                      # empty = full pipeline yolov8x; tracks default yolov8s.pt
     CV_CALIBRATION_PATH: Optional[Path] = None  # needed for speed/distance stats
     CV_EXTRA_ARGS: str = ""                 # e.g. "--no-ocr --ocr-sample-rate 5"
     CV_TIMEOUT_SECONDS: int = 4 * 60 * 60

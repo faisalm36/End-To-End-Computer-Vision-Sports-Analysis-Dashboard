@@ -326,6 +326,7 @@ CREATE TABLE IF NOT EXISTS player_tracks (
   annotated_path VARCHAR(500) NULL,
   meta           TEXT         NULL,                        -- JSON: CV meta.json + summary + adapter info
   stats          TEXT         NULL,                        -- JSON: target_stats.json or NULL
+  options        TEXT         NULL,                        -- JSON: spotlight_ring, name_label, playercam, scorebug, player_name, model
   created_at     DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at     DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   finished_at    DATETIME     NULL,
@@ -336,6 +337,27 @@ CREATE TABLE IF NOT EXISTS player_tracks (
   CONSTRAINT fk_pt_video FOREIGN KEY (video_id) REFERENCES match_videos (video_id) ON DELETE CASCADE,
   CONSTRAINT fk_pt_user FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE CASCADE,
   CONSTRAINT fk_pt_player FOREIGN KEY (player_id) REFERENCES players (player_id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- PlayerFocus highlight clip playlist (migration 011)
+CREATE TABLE IF NOT EXISTS player_highlights (
+  highlight_id   INT          NOT NULL AUTO_INCREMENT,
+  track_id       INT          NOT NULL,
+  video_id       INT          NOT NULL,
+  user_id        INT          NOT NULL,
+  title          VARCHAR(120) NULL,
+  kind           VARCHAR(32)  NOT NULL DEFAULT 'manual',
+  start_t        FLOAT        NOT NULL,
+  end_t          FLOAT        NOT NULL,
+  file_path      VARCHAR(500) NULL,
+  created_at     DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (highlight_id),
+  KEY ix_player_highlights_track_id (track_id),
+  KEY ix_player_highlights_video_id (video_id),
+  KEY ix_player_highlights_user_id (user_id),
+  CONSTRAINT fk_ph_track FOREIGN KEY (track_id) REFERENCES player_tracks (track_id) ON DELETE CASCADE,
+  CONSTRAINT fk_ph_video FOREIGN KEY (video_id) REFERENCES match_videos (video_id) ON DELETE CASCADE,
+  CONSTRAINT fk_ph_user FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- v0.7.0 injury-risk model (migration 010). *_enc columns = AES-256-GCM base64(nonce||ciphertext).

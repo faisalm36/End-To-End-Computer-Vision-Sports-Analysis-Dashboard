@@ -31,6 +31,9 @@ from cv.target_tracking import TargetSpec, TargetTracker
 from cv.replay_renderer import ReplayRenderer
 
 
+DEFAULT_TRACK_MODEL = 'yolov8s.pt'  # Lightweight single-player lock-on (configurable)
+
+
 def track_player(
     video_path: str,
     output_dir: str,
@@ -39,10 +42,15 @@ def track_player(
     target_bbox: tuple = None,
     target_jersey: int = None,
     target_team: str = None,
-    model_path: str = 'yolov8x.pt',
-    calibration_path: str = None
+    model_path: str = DEFAULT_TRACK_MODEL,
+    calibration_path: str = None,
+    spotlight_ring: bool = True,
+    name_label: bool = True,
+    playercam: bool = False,
+    scorebug: bool = False,
+    player_name: str = None,
 ):
-    """Track a specific player through video.
+    """Track a specific player through video (PlayerFocus / Always-on Spotlight).
     
     Args:
         video_path: Absolute path to video
@@ -52,8 +60,13 @@ def track_player(
         target_bbox: Target bbox (x1,y1,x2,y2)
         target_jersey: Target jersey number
         target_team: Target team ('A' or 'B')
-        model_path: Path to YOLO model
+        model_path: Path to YOLO model (default yolov8s.pt for lightweight lock-on)
         calibration_path: Path to calibration file
+        spotlight_ring: Draw Trace-style glowing foot ellipse
+        name_label: Draw floating name tag
+        playercam: Damped auto-zoom follow crop
+        scorebug: Burn-in distance/speed scorebug (independent toggle)
+        player_name: Optional display name for the spotlight label
     
     Returns:
         Exit code (0 = success, 1 = error, 3 = target not found/ambiguous)
@@ -65,7 +78,7 @@ def track_player(
     # Build target spec
     spec = None
     if target_frame is not None and target_bbox is not None:
-        spec = TargetSpec(target_frame=target_frame, target_bbox=target_bbox)
+        spec = TargetSpec(target_frame=target_frame, target_bbox=target_bbox, player_name=player_name)
     elif target_jersey is not None:
         # Map team label A/B to internal 0/1
         team_int = None
@@ -73,7 +86,7 @@ def track_player(
             team_int = 0
         elif target_team == 'B':
             team_int = 1
-        spec = TargetSpec(target_jersey=target_jersey, target_team=team_int)
+        spec = TargetSpec(target_jersey=target_jersey, target_team=team_int, player_name=player_name)
     else:
         print("Error: Must specify either (--frame + --bbox) or --jersey", file=sys.stderr)
         return 1
@@ -89,7 +102,7 @@ def track_player(
     print("Initializing pipeline...")
     pipeline = SoccerAnalyticsPipeline(
         config=config,
-        model_path=model_path,
+        model_path=model_path or DEFAULT_TRACK_MODEL,
         device=device,
         enable_ocr=True,
         tracker='botsort'
@@ -103,7 +116,14 @@ def track_player(
             video_path=video_path,
             output_dir=str(output_dir),
             target_spec=spec,
-            progress_callback=lambda pct: print(f"Processing frames: {pct}%", flush=True)
+            progress_callback=lambda pct: print(f"Processing frames: {pct}%", flush=True),
+            spotlight_options={
+                'spotlight_ring': spotlight_ring,
+                'name_label': name_label,
+                'playercam': playercam,
+                'scorebug': scorebug,
+                'player_name': player_name,
+            },
         )
         
         if not result['success']:
@@ -214,8 +234,8 @@ def main():
     parser.add_argument(
         '--model',
         type=str,
-        default='yolov8x.pt',
-        help='Path to YOLO model weights (default: yolov8x.pt)'
+        default=DEFAULT_TRACK_MODEL,
+        help=f'Path to YOLO model weights (default: {DEFAULT_TRACK_MODEL})'
     )
     
     parser.add_argument(
@@ -224,6 +244,26 @@ def main():
         default=None,
         help='Path to calibration file (optional)'
     )
+
+    # Trace-style Always-on Spotlight toggles
+    parser.add_argument('--spotlight-ring', dest='spotlight_ring', action='store_true', default=True,
+                        help='Draw glowing foot spotlight ring (default: on)')
+    parser.add_argument('--no-spotlight-ring', dest='spotlight_ring', action='store_false',
+                        help='Disable spotlight ring')
+    parser.add_argument('--name-label', dest='name_label', action='store_true', default=True,
+                        help='Draw floating player name label (default: on)')
+    parser.add_argument('--no-name-label', dest='name_label', action='store_false',
+                        help='Disable name label')
+    parser.add_argument('--playercam', dest='playercam', action='store_true', default=False,
+                        help='Enable damped PlayerCam auto-zoom follow')
+    parser.add_argument('--no-playercam', dest='playercam', action='store_false',
+                        help='Disable PlayerCam (default)')
+    parser.add_argument('--scorebug', dest='scorebug', action='store_true', default=False,
+                        help='Burn-in distance/speed scorebug')
+    parser.add_argument('--no-scorebug', dest='scorebug', action='store_false',
+                        help='Disable scorebug (default)')
+    parser.add_argument('--player-name', type=str, default=None,
+                        help='Display name for the floating spotlight label')
     
     args = parser.parse_args()
     
@@ -275,7 +315,12 @@ def main():
         target_jersey=args.jersey,
         target_team=args.team,
         model_path=args.model,
-        calibration_path=args.calibration
+        calibration_path=args.calibration,
+        spotlight_ring=args.spotlight_ring,
+        name_label=args.name_label,
+        playercam=args.playercam,
+        scorebug=args.scorebug,
+        player_name=args.player_name,
     )
     
     sys.exit(exit_code)

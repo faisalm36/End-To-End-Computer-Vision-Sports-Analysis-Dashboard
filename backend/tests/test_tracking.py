@@ -100,7 +100,7 @@ def probe(path: Path, count=False) -> dict:
 
 TRACK_KEYS = {"track_id", "video_id", "status", "stage", "progress", "error_message", "error_code", "target", "fps",
               "frame_count", "width", "height", "annotated_url", "frames_url", "source", "summary", "stats",
-              "warnings", "created_at", "updated_at", "finished_at"}
+              "options", "warnings", "created_at", "updated_at", "finished_at"}
 
 
 # ------------------------------------------------------------------ full flow (stub)
@@ -552,7 +552,7 @@ def test_video_delete_removes_tracks_and_cached_frames(client, coach, clip):
 def test_track_deleted_while_running_stops_cleanly(client, coach, video, monkeypatch):
     calls = []
 
-    def fake_stub(video_, geo, target, out_dir, progress):
+    def fake_stub(video_, geo, target, out_dir, progress, options=None):
         calls.append(1)
         db = SessionLocal()
         db.query(PlayerTrack).filter(PlayerTrack.video_id == video_.video_id,
@@ -635,16 +635,19 @@ def test_real_mode_command_building(monkeypatch, tmp_root):
         "--out", str(out.resolve()), "--device", "mps", "--model", "yolov8m.pt"]
     base = ["/opt/cv/bin/python", "-m", "cv.track_player", "--video", str(v.resolve()), "--out", str(out.resolve()),
             "--device", "mps"]
-    tail = ["--model", "yolov8m.pt", "--calibration", str((tmp_root / "cal.json").resolve())]
+    spot = ["--spotlight-ring", "--name-label", "--no-playercam", "--no-scorebug"]
+    tail = ["--model", "yolov8m.pt", "--calibration", str((tmp_root / "cal.json").resolve())] + spot
     assert trk.build_track_player_cmd(v, out, trk.Target("bbox", 12, (10.0, 20.5, 40.25, 99.999))) == \
         base + ["--frame", "12", "--bbox", "10,20.5,40.25,100"] + tail
     assert trk.build_track_player_cmd(v, out, trk.Target("jersey", jersey_number=7, team="B")) == \
         base + ["--jersey", "7", "--team", "B"] + tail
     monkeypatch.setattr(settings, "CV_MODEL", "")
     monkeypatch.setattr(settings, "CV_CALIBRATION_PATH", None)
+    default_model = ["--model", trk.DEFAULT_TRACK_MODEL] + spot
     assert trk.build_track_player_cmd(v, out, trk.Target("jersey", jersey_number=7, team="B")) == \
-        base + ["--jersey", "7", "--team", "B"]
-    assert trk.build_track_player_cmd(v, out, trk.Target("jersey", jersey_number=7)) == base + ["--jersey", "7"]
+        base + ["--jersey", "7", "--team", "B"] + default_model
+    assert trk.build_track_player_cmd(v, out, trk.Target("jersey", jersey_number=7)) == \
+        base + ["--jersey", "7"] + default_model
 
 
 FAKE_DETECT = '''
@@ -669,82 +672,16 @@ json.dump({"frame": frame, "t": float(a.t), "width": 320, "height": 240, "candid
 FAKE_TRACK = '''
 import argparse, json, pathlib, shutil, sys
 p = argparse.ArgumentParser()
-for a in ("--video", "--out", "--device", "--frame", "--bbox", "--jersey", "--team", "--model", "--calibration"):
+for a in ("--video", "--out", "--device", "--frame", "--bbox", "--jersey", "--team", "--model", "--calibration", "--player-name"):
     p.add_argument(a)
-a = p.parse_args()
-out = pathlib.Path(a.out)
-(out / "args.json").write_text(json.dumps(vars(a)))
-if a.jersey == "99":
-    print("target not found", flush=True)
-    sys.exit(3)
-if a.jersey == "98":
-    print("boom: CUDA out of memory", flush=True)
-    sys.exit(1)
-for pct in (0, 50, 100):
-    print(f"Processing frames: {pct}%", flush=True)
-frames = [
-    {"frame": 0, "t": 0.0, "bbox": [10, 20, 40, 100], "confidence": 0.9, "status": "tracked", "state": "tracked",
-     "pitch_x": 10.123, "pitch_y": 20.456},
-    {"frame": 1, "t": 0.1, "bbox": [11, 20, 41, 100], "confidence": 0.8, "status": "interpolated", "state": "occluded"},
-    {"frame": 2, "t": 0.2, "bbox": [12, 20, 42, 100], "confidence": 0.7, "status": "tracked", "state": "lost"},
-    {"frame": 3, "t": 0.3, "bbox": None, "confidence": None, "status": "lost", "state": "occluded"},
-    {"frame": 4, "t": 0.4, "bbox": [14, 20, 44, 100], "confidence": 0.85, "status": "lost", "state": "reacquired"},
-    {"frame": 5, "t": 0.5, "bbox": [15, 20, 45, 100], "confidence": 0.8, "status": "interpolated"},
-    {"frame": 6, "t": 0.6, "bbox": [16, 20, 46, 100], "confidence": 0.8, "status": "lost"},
-    {"frame": 7, "bbox": [17, 20, 47, 100], "confidence": 0.8, "status": "weird", "state": "dancing"},
-    {"t": 0.8, "bbox": [1, 2, 3, 4]},
-]
-json.dump({"schema_version": "1.0", "fps": 10, "width": 320, "height": 240, "total_frames": 40,
-           "target": {"jersey_number": int(a.jersey) if a.jersey else 9, "team": a.team or "A",
-                      "init_frame": int(a.frame or 0), "player_uid": "p-42", "track_ids": [3, 17]},
-           "frames": frames}, open(out / "track.json", "w"))
-json.dump({"pipeline_version": "2.1.0", "tracker": "botsort+reid", "coverage_pct": 62.5, "lost_frames": 2,
-           "warnings": ["low light"], "reacquisition_count": 1, "lost_segments": [[2, 3]]}, open(out / "meta.json", "w"))
-json.dump({"jersey_number": 9, "distance_km": 0.031, "top_speed_kmh": 24.1, "minutes_played_s": 4.0,
-           "player_uid": "p-42", "contributing_track_ids": [3, 17]}, open(out / "target_stats.json", "w"))
-shutil.copy(a.video, out / "replay.mp4")
-'''
-
-
-@pytest.fixture()
-def fake_cv(tmp_root, monkeypatch):
-    root = tmp_root / "fake-cv-repo"
-    (root / "cv").mkdir(parents=True, exist_ok=True)
-    (root / "cv" / "__init__.py").write_text("")
-    (root / "cv" / "detect_frame.py").write_text(textwrap.dedent(FAKE_DETECT))
-    (root / "cv" / "track_player.py").write_text(textwrap.dedent(FAKE_TRACK))
-    monkeypatch.setattr(settings, "CV_PIPELINE_PATH", root / "cv" / "run_pipeline.py")
-    monkeypatch.setattr(settings, "TRACK_PIPELINE_MODE", "auto")
-    monkeypatch.setattr(settings, "CV_PYTHON", sys.executable)
-    monkeypatch.setattr(settings, "CV_DEVICE", "cpu")
-    monkeypatch.setattr(settings, "CV_PIPELINE_STUB", False)   # irrelevant: auto picks real because both modules exist
-    return root
-
-
-FAKE_DETECT = '''
-import argparse, json, pathlib, shutil, subprocess
-p = argparse.ArgumentParser()
-for a in ("--video", "--t", "--out", "--device", "--model"):
-    p.add_argument(a)
-a = p.parse_args()
-out = pathlib.Path(a.out)
-(out / "args.json").write_text(json.dumps(vars(a)))
-subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", a.t, "-i", a.video, "-frames:v", "1", str(out / "frame.jpg")],
-               check=True)
-frame = int(round(float(a.t) * 10))
-json.dump({"frame": frame, "t": float(a.t), "width": 320, "height": 240, "candidates": [
-    {"bbox": [10, 20, 40, 100], "confidence": 0.91, "team": "A", "jersey_number": 9, "class": "player"},
-    {"bbox_x1": 50, "bbox_y1": 60, "bbox_x2": 80, "bbox_y2": 140, "confidence": 0.5, "team": 1,
-     "jersey_number": None, "class": "goalkeeper"},
-    {"bbox": [5, 5, 1, 1], "confidence": 0.9},
-    {"bbox": [100, 20, 130, 90], "confidence": 1.7, "team": "x", "jersey_number": 123}]}, open(out / "candidates.json", "w"))
-'''
-
-FAKE_TRACK = '''
-import argparse, json, pathlib, shutil, sys
-p = argparse.ArgumentParser()
-for a in ("--video", "--out", "--device", "--frame", "--bbox", "--jersey", "--team", "--model", "--calibration"):
-    p.add_argument(a)
+p.add_argument("--spotlight-ring", dest="spotlight_ring", action="store_true", default=True)
+p.add_argument("--no-spotlight-ring", dest="spotlight_ring", action="store_false")
+p.add_argument("--name-label", dest="name_label", action="store_true", default=True)
+p.add_argument("--no-name-label", dest="name_label", action="store_false")
+p.add_argument("--playercam", dest="playercam", action="store_true", default=False)
+p.add_argument("--no-playercam", dest="playercam", action="store_false")
+p.add_argument("--scorebug", dest="scorebug", action="store_true", default=False)
+p.add_argument("--no-scorebug", dest="scorebug", action="store_false")
 a = p.parse_args()
 out = pathlib.Path(a.out)
 (out / "args.json").write_text(json.dumps(vars(a)))

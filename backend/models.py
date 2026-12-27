@@ -291,10 +291,29 @@ class PlayerTrack(Base):
     annotated_path: Mapped[Optional[str]] = mapped_column(String(500))
     meta: Mapped[Optional[str]] = mapped_column(Text)   # JSON: CV meta.json + track summary + adapter info
     stats: Mapped[Optional[str]] = mapped_column(Text)  # JSON: target_stats.json (player_match_stats-shaped) or NULL
+    # Trace-style PlayerFocus / Always-on Spotlight toggles (migration 011)
+    options: Mapped[Optional[str]] = mapped_column(Text)  # JSON: spotlight_ring, name_label, playercam, scorebug, player_name, model
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, server_default=func.current_timestamp())  # UTC
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow,
                                                  server_default=func.current_timestamp())  # UTC
     finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime)  # UTC
+
+
+class PlayerHighlight(Base):
+    """Saved highlight clip trimmed from a tracked player's spotlight replay (migration 011)."""
+    __tablename__ = "player_highlights"
+    __table_args__ = (Index("ix_player_highlights_track_id", "track_id"),)
+
+    highlight_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    track_id: Mapped[int] = mapped_column(ForeignKey("player_tracks.track_id", ondelete="CASCADE"))
+    video_id: Mapped[int] = mapped_column(ForeignKey("match_videos.video_id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.user_id", ondelete="CASCADE"), index=True)
+    title: Mapped[Optional[str]] = mapped_column(String(120))
+    kind: Mapped[str] = mapped_column(String(32), default="manual", server_default="manual")  # manual|sprint|high_speed
+    start_t: Mapped[float] = mapped_column(Float)
+    end_t: Mapped[float] = mapped_column(Float)
+    file_path: Mapped[Optional[str]] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, server_default=func.current_timestamp())
 
 
 # --------------------------------------------------------------------------- tags (migration 005)

@@ -13,6 +13,14 @@ const classNote = (p) => (p.cls === 'referee' ? 'Referee' : p.cls === 'goalkeepe
 // Pick mode (UI/UX spec §1): scrub to a frame, see that frame's detections as boxes,
 // click (or Tab/arrows + Enter) to select, confirm with "Track this player".
 // Or pick by shirt number from the stats rows.
+const DEFAULT_SPOTLIGHT = {
+  spotlight_ring: true,
+  name_label: true,
+  playercam: false,
+  scorebug: false,
+  player_name: '',
+};
+
 export default function PickMode({ fps, frameCount, width, height, sourceUrl, loadDetections, roster = [], initialFrame = null, onStart, starting = false, startError = null }) {
   const [frame, setFrame] = useState(initialFrame ?? 0);
   // Detections result for `det.frame`; while it differs from `frame` we're loading.
@@ -20,6 +28,7 @@ export default function PickMode({ fps, frameCount, width, height, sourceUrl, lo
   const [selected, setSelected] = useState(null); // {kind:'box', det} | {kind:'jersey', row}
   const [showRefs, setShowRefs] = useState(true);
   const [team, setTeam] = useState('');
+  const [spotlight, setSpotlight] = useState(DEFAULT_SPOTLIGHT);
   const [playing, setPlaying] = useState(false);
   const [mediaSize, setMediaSize] = useState({ w: width, h: height });
   const boxRef = useRef(null);
@@ -108,12 +117,38 @@ export default function PickMode({ fps, frameCount, width, height, sourceUrl, lo
 
   const start = () => {
     if (!selected) return;
+    const spot = {
+      spotlight_ring: spotlight.spotlight_ring,
+      name_label: spotlight.name_label,
+      playercam: spotlight.playercam,
+      scorebug: spotlight.scorebug,
+      player_name: spotlight.player_name.trim() || undefined,
+      model: 'yolov8s.pt',
+    };
     if (selected.kind === 'box') {
       const p = selected.det;
-      onStart({ frame: det.data?.frame ?? frame, bbox: p.bbox, player_id: p.player_id ?? undefined, jersey_number: p.jersey_number ?? undefined, team: p.team ?? undefined });
+      const autoName =
+        spot.player_name ||
+        (p.jersey_number != null ? `#${p.jersey_number}` : undefined);
+      onStart({
+        frame: det.data?.frame ?? frame,
+        bbox: p.bbox,
+        player_id: p.player_id ?? undefined,
+        jersey_number: p.jersey_number ?? undefined,
+        team: p.team ?? undefined,
+        ...spot,
+        player_name: autoName,
+      });
     } else {
       const r = selected.row;
-      onStart({ player_id: r.player_id ?? undefined, jersey_number: r.jersey_number ?? undefined, team: team || undefined });
+      const autoName = spot.player_name || r.name || (r.jersey_number != null ? `#${r.jersey_number}` : undefined);
+      onStart({
+        player_id: r.player_id ?? undefined,
+        jersey_number: r.jersey_number ?? undefined,
+        team: team || undefined,
+        ...spot,
+        player_name: autoName,
+      });
     }
   };
 
@@ -339,6 +374,48 @@ export default function PickMode({ fps, frameCount, width, height, sourceUrl, lo
             </select>
           </section>
         )}
+
+        <section className={`${card} p-4`} data-spotlight-toggles aria-labelledby="spotlight-title">
+          <h2 id="spotlight-title" className={label}>
+            Always-on Spotlight
+          </h2>
+          <p className="mt-1 text-caption text-fg-muted">Trace-style export toggles — applied when you generate the track.</p>
+          <ul className="mt-3 space-y-2.5">
+            {[
+              ['spotlight_ring', 'Spotlight ring', 'Glowing ellipse at the player’s feet'],
+              ['name_label', 'Player name label', 'Floating name tag above the head'],
+              ['playercam', 'PlayerCam auto-zoom', 'Damped crop that follows the player'],
+              ['scorebug', 'Broadcast scorebug', 'Burn-in distance/speed overlay'],
+            ].map(([key, title, hint]) => (
+              <li key={key}>
+                <label className="flex cursor-pointer items-start gap-2.5">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(spotlight[key])}
+                    onChange={(e) => setSpotlight((s) => ({ ...s, [key]: e.target.checked }))}
+                    className="mt-0.5 accent-[var(--color-accent)]"
+                  />
+                  <span>
+                    <span className="block text-body text-fg">{title}</span>
+                    <span className="block text-caption text-fg-muted">{hint}</span>
+                  </span>
+                </label>
+              </li>
+            ))}
+          </ul>
+          <label htmlFor="spotlight-name" className="mt-3 block text-caption text-fg-muted">
+            Display name (optional)
+          </label>
+          <input
+            id="spotlight-name"
+            type="text"
+            value={spotlight.player_name}
+            onChange={(e) => setSpotlight((s) => ({ ...s, player_name: e.target.value }))}
+            placeholder="e.g. #10 Silva"
+            maxLength={80}
+            className={`mt-1 h-10 w-full rounded-lg border border-line-input bg-surface-base px-2 text-body text-fg ${focusRing}`}
+          />
+        </section>
       </aside>
     </div>
   );
