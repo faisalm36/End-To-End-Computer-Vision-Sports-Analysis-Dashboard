@@ -484,6 +484,28 @@ def _ffmpeg() -> str:
     return exe
 
 
+_drawtext: Optional[bool] = None
+
+
+def _ffmpeg_has_drawtext() -> bool:
+    """True when this ffmpeg build includes the drawtext filter (needs libfreetype).
+
+    Homebrew's default macOS ffmpeg often omits libfreetype, so stub overlays must
+    fall back to drawbox-only graphs instead of failing with 'No such filter: drawtext'.
+    """
+    global _drawtext
+    if _drawtext is None:
+        try:
+            out = subprocess.run(
+                [_ffmpeg(), "-hide_banner", "-filters"],
+                capture_output=True, text=True, timeout=30,
+            ).stdout
+            _drawtext = bool(re.search(r"\bdrawtext\b", out or ""))
+        except (OSError, subprocess.SubprocessError, TrackError):
+            _drawtext = False
+    return bool(_drawtext)
+
+
 def _extract_frame(src: Path, t: float, dest: Path) -> bool:
     try:
         r = subprocess.run([_ffmpeg(), "-v", "error", "-y", "-ss", f"{t:.3f}", "-i", str(src), "-frames:v", "1",
@@ -1234,21 +1256,36 @@ def _render_stub_replay(video: MatchVideo, geo: Geometry, path: dict, gaps: list
             f"[vtmp][bi]overlay=x='{x}':y='{y}':enable='({interp})*not({lost})':shortest=1[v1]"
         )
         last = "v1"
-    # Optional name via drawtext (skip if font unavailable — still produces a valid MP4)
+    # Optional name / scorebug text via drawtext when available; otherwise keep a
+    # portable drawbox-only graph (Homebrew macOS ffmpeg often lacks libfreetype).
     label = (player_name or (f"#{jersey}" if jersey is not None else "Player"))
     label = "".join(c if c.isalnum() or c in " #._-" else "_" for c in label)[:40]
-    if options.get("name_label", True):
+    can_drawtext = _ffmpeg_has_drawtext()
+    if options.get("name_label", True) and can_drawtext:
         graph_parts.append(
             f"[{last}]drawtext=text='{label}':x='{x}':y='max(12\\,({y})-22)':fontsize=14:"
             f"fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=3:enable='not({lost})'[v2]"
         )
         last = "v2"
-    if options.get("scorebug"):
+    elif options.get("name_label", True):
+        # Approximate the floating name tag with a small opaque bar above the player.
+        tag_w, tag_h = max(48, min(160, 10 + 8 * len(label))), 18
+        graph_parts.append(f"color=c=black@0.65:s={tag_w}x{tag_h}:r={geo.fps:g},format=rgba[ntag]")
         graph_parts.append(
-            f"[{last}]drawbox=x=12:y=ih-64:w=100:h=48:color=black@0.7:t=fill,"
-            f"drawtext=text='{label}':x=18:y=ih-56:fontsize=11:fontcolor=white,"
-            f"drawtext=text='42 m':x=18:y=ih-40:fontsize=11:fontcolor=white[v3]"
+            f"[{last}][ntag]overlay=x='{x}':y='max(8\\,({y})-22)':enable='not({lost})':shortest=1[v2]"
         )
+        last = "v2"
+    if options.get("scorebug"):
+        if can_drawtext:
+            graph_parts.append(
+                f"[{last}]drawbox=x=12:y=ih-64:w=100:h=48:color=black@0.7:t=fill,"
+                f"drawtext=text='{label}':x=18:y=ih-56:fontsize=11:fontcolor=white,"
+                f"drawtext=text='42 m':x=18:y=ih-40:fontsize=11:fontcolor=white[v3]"
+            )
+        else:
+            graph_parts.append(
+                f"[{last}]drawbox=x=12:y=ih-64:w=100:h=48:color=black@0.7:t=fill[v3]"
+            )
         last = "v3"
     graph = ";".join(graph_parts) + f";[{last}]pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]"
     cmd = [_ffmpeg(), "-v", "error", "-y", *inp, "-filter_complex", graph, "-map", "[out]", "-an", *keep, *_h264_args(),

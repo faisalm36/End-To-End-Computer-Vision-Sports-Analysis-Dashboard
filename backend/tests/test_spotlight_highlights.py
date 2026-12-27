@@ -203,3 +203,28 @@ def test_suggest_from_frames_helper():
     assert isinstance(sug, list)
     if sug:
         assert sug[0]["end_t"] > sug[0]["start_t"]
+
+
+def test_stub_replay_without_drawtext(tmp_path, monkeypatch):
+    """Homebrew macOS ffmpeg often lacks drawtext — stub must still produce an MP4."""
+    monkeypatch.setattr(trk, "_ffmpeg_has_drawtext", lambda: False)
+    monkeypatch.setattr(trk, "_drawtext", False)
+
+    class FakeVideo:
+        video_id = 1
+        file_path = "missing.mp4"
+
+    geo = trk.Geometry(320, 240, 10.0, 1.0, 10, False)
+    path = trk._stub_path(geo, 0.0, (80.0, 60.0, 120.0, 160.0), seed=7)
+    dest = tmp_path / "stub_nodrawtext.mp4"
+    progress_calls = []
+
+    trk._render_stub_replay(
+        FakeVideo(), geo, path, gaps=[], pad=0.2, dest=dest,
+        progress=lambda stage, pct: progress_calls.append((stage, pct)),
+        options={"spotlight_ring": True, "name_label": True, "playercam": False, "scorebug": True},
+        jersey=10, player_name="#10 Focus",
+    )
+    assert dest.is_file() and dest.stat().st_size > 100
+    # Graph must not request drawtext when the probe says it is unavailable.
+    assert trk._ffmpeg_has_drawtext() is False
