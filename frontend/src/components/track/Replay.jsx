@@ -18,6 +18,7 @@ import {
 } from '../../lib/tracking';
 import { btn, card, focusRing, label } from '../classes';
 import { useContentRect, usePrefersReducedMotion, useVideoFrame, isTypingTarget } from './hooks';
+import HighlightPlaylist from './HighlightPlaylist';
 import { ConfidenceTimeline, CropThumb, SegmentedToggle } from './parts';
 
 const num = (v) => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
@@ -157,7 +158,8 @@ export default function Replay({ track, data, sourceUrl, annotatedUrl, player = 
   const height = data.height || track.height || 9;
   const overlayOk = Boolean(sourceUrl) && n > 0;
   const annotatedOk = Boolean(annotatedUrl);
-  const [mode, setMode] = useState(overlayOk ? 'overlay' : 'annotated');
+  // Prefer the Trace-style spotlight export (native controls) when available
+  const [mode, setMode] = useState(annotatedOk ? 'annotated' : overlayOk ? 'overlay' : 'annotated');
   const [playing, setPlaying] = useState(false);
   const [rate, setRate] = useState(1);
   const [loop, setLoop] = useState(false);
@@ -306,21 +308,24 @@ export default function Replay({ track, data, sourceUrl, annotatedUrl, player = 
   const currentIssue = issues.find((s) => frame >= s.start && frame <= s.end) ?? null;
   const modeOptions = [
     {
+      value: 'annotated',
+      label: 'Spotlight export',
+      disabled: !annotatedOk,
+      reason: 'The server didn’t produce a spotlight video for this track.',
+      reasonId: 'mode-reason-annotated',
+    },
+    {
       value: 'overlay',
       label: 'Live overlay',
       disabled: !overlayOk,
       reason: !sourceUrl ? 'The original video isn’t available from this server.' : 'No per-frame track data.',
       reasonId: 'mode-reason-overlay',
     },
-    {
-      value: 'annotated',
-      label: 'Annotated video',
-      disabled: !annotatedOk,
-      reason: 'The server didn’t produce an annotated video for this track.',
-      reasonId: 'mode-reason-annotated',
-    },
   ];
   const disabledReasons = modeOptions.filter((o) => o.disabled);
+  const nativeControls = mode === 'annotated';
+  const durationSec = n > 0 && fps ? n / fps : null;
+  const spotOpts = track.options || {};
 
   return (
     <div className="grid gap-6 lg:grid-cols-3">
@@ -334,6 +339,19 @@ export default function Replay({ track, data, sourceUrl, annotatedUrl, player = 
               </p>
             ))}
           </div>
+          {(spotOpts.spotlight_ring || spotOpts.name_label || spotOpts.playercam || spotOpts.scorebug) && (
+            <p className="mb-2 text-caption text-fg-muted" data-spotlight-summary>
+              Spotlight:{' '}
+              {[
+                spotOpts.spotlight_ring !== false ? 'ring' : null,
+                spotOpts.name_label !== false ? 'name' : null,
+                spotOpts.playercam ? 'PlayerCam' : null,
+                spotOpts.scorebug ? 'scorebug' : null,
+              ]
+                .filter(Boolean)
+                .join(' · ') || 'custom'}
+            </p>
+          )}
           <div
             ref={boxRef}
             className={`relative w-full overflow-hidden rounded-2xl bg-slate-950 ring-1 ring-line ${fullscreen ? 'h-[70vh]' : 'aspect-video max-h-[70vh]'}`}
@@ -345,7 +363,8 @@ export default function Replay({ track, data, sourceUrl, annotatedUrl, player = 
                 ref={videoRef}
                 src={src}
                 playsInline
-                muted
+                muted={!nativeControls}
+                controls={nativeControls}
                 preload="auto"
                 crossOrigin={undefined}
                 onLoadedMetadata={onLoaded}
@@ -353,25 +372,28 @@ export default function Replay({ track, data, sourceUrl, annotatedUrl, player = 
                 onPause={() => setPlaying(false)}
                 onEnded={() => setPlaying(false)}
                 className="absolute inset-0 size-full object-contain"
-                aria-label={mode === 'overlay' ? 'Original video with live tracking overlay' : 'Annotated tracking video from the server'}
+                aria-label={mode === 'overlay' ? 'Original video with live tracking overlay' : 'PlayerFocus spotlight export'}
               />
             ) : null}
-            <canvas ref={canvasRef} aria-hidden="true" className="pointer-events-none absolute inset-0 size-full" data-overlay={mode === 'overlay' ? 'on' : 'off'} />
-            {view.state === 'lost' && (
+            {/* Overlay canvas only in live overlay mode — never cover native spotlight controls */}
+            {!nativeControls && (
+              <canvas ref={canvasRef} aria-hidden="true" className="pointer-events-none absolute inset-0 size-full" data-overlay="on" />
+            )}
+            {!nativeControls && view.state === 'lost' && (
               <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center">
                 <span role="status" className="rounded-full bg-slate-800 px-3 py-1 text-caption font-medium text-slate-100 border border-dashed border-slate-400" data-badge="lost">
                   Player lost
                 </span>
               </div>
             )}
-            {view.state === 'occluded' && (
+            {!nativeControls && view.state === 'occluded' && (
               <div className="pointer-events-none absolute left-3 top-3">
                 <span className="rounded-full bg-slate-800/90 px-3 py-1 text-caption font-medium text-slate-100 ring-1 ring-slate-600" data-badge="occluded">
                   Occluded · estimated position
                 </span>
               </div>
             )}
-            {view.low && (
+            {!nativeControls && view.low && (
               <div className="pointer-events-none absolute left-3 top-3">
                 <span className="rounded-full bg-slate-800/90 px-3 py-1 text-caption font-medium text-slate-100 ring-1 ring-slate-600" data-badge="low">
                   Low confidence
@@ -379,6 +401,13 @@ export default function Replay({ track, data, sourceUrl, annotatedUrl, player = 
               </div>
             )}
           </div>
+          {nativeControls && annotatedUrl && (
+            <div className="mt-3 flex flex-wrap gap-2">
+              <a href={annotatedUrl} download className={`${btn.secondary} h-9`}>
+                Download spotlight MP4
+              </a>
+            </div>
+          )}
 
           <ConfidenceTimeline className="mt-8" frames={frames} fps={fps} frame={frame} onSeek={(f) => seek(f)} lostSegments={serverSummary?.lost_segments} />
           <p className="mt-2 font-mono text-caption text-fg-secondary" data-summary={stats.fromServer ? 'server' : 'derived'}>
@@ -389,7 +418,9 @@ export default function Replay({ track, data, sourceUrl, annotatedUrl, player = 
               : 'No per-frame track data.'}
           </p>
 
-          {/* Playback controls (spec §4); wraps to two rows below md. */}
+          {/* Custom playback controls for live overlay only — spotlight export uses native <video controls> */}
+          {!nativeControls && (
+          <>
           <div className="mt-3 flex flex-wrap items-center gap-x-1 gap-y-2" role="group" aria-label="Playback controls">
             <button type="button" className={ctrl} onClick={() => step(-1)} aria-label="Previous frame" title="Previous frame (, or <)">
               <span aria-hidden="true" className="font-mono text-body">
@@ -489,6 +520,10 @@ export default function Replay({ track, data, sourceUrl, annotatedUrl, player = 
               {currentIssue ? ` · issue ${issues.indexOf(currentIssue) + 1} of ${issues.length}` : ''}
             </p>
           </div>
+          </>
+          )}
+
+          <HighlightPlaylist trackId={track.track_id} durationSec={durationSec} demo={demo} />
         </div>
       </div>
 

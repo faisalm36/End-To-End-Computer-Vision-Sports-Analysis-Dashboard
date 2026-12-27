@@ -675,8 +675,55 @@ export const getDetections = (videoId, frame, opts) =>
 
 // Body: bbox + frame (the clicked box, with its player_id / jersey_number / team as labels), OR player_id,
 // OR jersey_number (team optional). The server picks bbox, then player_id, then jersey_number.
-export const createTrack = (videoId, { frame, bbox, player_id, jersey_number, team } = {}) =>
-  request(`/api/videos/${vid(videoId)}/tracks`, { method: 'POST', body: clean({ frame: bbox ? frame : undefined, bbox, player_id, jersey_number, team }) }).then(normalizeTrack);
+export const createTrack = (
+  videoId,
+  {
+    frame,
+    bbox,
+    player_id,
+    jersey_number,
+    team,
+    spotlight_ring,
+    name_label,
+    playercam,
+    scorebug,
+    player_name,
+    model,
+  } = {},
+) =>
+  request(`/api/videos/${vid(videoId)}/tracks`, {
+    method: 'POST',
+    body: clean({
+      frame: bbox ? frame : undefined,
+      bbox,
+      player_id,
+      jersey_number,
+      team,
+      spotlight_ring,
+      name_label,
+      playercam,
+      scorebug,
+      player_name,
+      model,
+    }),
+  }).then(normalizeTrack);
+
+// PlayerFocus highlight playlist
+export const listHighlightSuggestions = (trackId, opts) =>
+  request(`/api/tracks/${vid(trackId)}/highlight-suggestions`, opts);
+
+export const listHighlights = (trackId, opts) => request(`/api/tracks/${vid(trackId)}/highlights`, opts);
+
+export const createHighlight = (trackId, { start_t, end_t, title, kind } = {}) =>
+  request(`/api/tracks/${vid(trackId)}/highlights`, {
+    method: 'POST',
+    body: clean({ start_t, end_t, title, kind }),
+  });
+
+export const deleteHighlight = (highlightId) =>
+  request(`/api/highlights/${vid(highlightId)}`, { method: 'DELETE' });
+
+export const highlightClipSrc = (highlight) => mediaSrc(highlight?.clip_url);
 
 export const listTracks = (videoId, opts) => request(`/api/videos/${vid(videoId)}/tracks`, opts).then(normalizeTrackList);
 

@@ -340,10 +340,23 @@ def _check_norm_box(b: Optional[list[float]]) -> Optional[list[float]]:
     return b
 
 
+class SpotlightOptionsIn(BaseModel):
+    """Trace-style Always-on Spotlight toggles (set before generating a track)."""
+    model_config = ConfigDict(extra="ignore")
+
+    spotlight_ring: bool = Field(True, description="Glowing ellipse at the player's feet")
+    name_label: bool = Field(True, description="Floating name tag above the player")
+    playercam: bool = Field(False, description="Damped auto-zoom follow (PlayerCam)")
+    scorebug: bool = Field(False, description="Burn-in distance/speed scorebug (independent of spotlight)")
+    player_name: Optional[str] = Field(None, max_length=80, description="Display name for the floating label")
+    model: Optional[str] = Field("yolov8s.pt", max_length=120, description="YOLO weights for lightweight lock-on")
+
+
 class TrackCreateIn(BaseModel):
     """POST /api/videos/{id}/tracks. Needs ONE of: bbox + (frame or t) | player_id | jersey_number.
     When several are given, bbox wins over player_id, which wins over jersey_number; the others are kept as
     labels (e.g. the clicked detection's player_id / jersey_number / team). team is always optional.
+    Spotlight toggles are optional and stored on the track job.
     Unknown fields are ignored."""
     model_config = ConfigDict(extra="ignore")
 
@@ -354,12 +367,28 @@ class TrackCreateIn(BaseModel):
     player_id: Optional[Annotated[StrictInt, Field(ge=1)]] = Field(None, description="App player id (from detections)")
     jersey_number: Optional[Annotated[StrictInt, Field(ge=0, le=99)]] = Field(None, description="Shirt number 0-99")
     team: Optional[Literal["A", "B"]] = Field(None, description="CV team label A | B (optional)")
+    # Flat spotlight fields (also accepted nested under `spotlight`)
+    spotlight_ring: Optional[bool] = True
+    name_label: Optional[bool] = True
+    playercam: Optional[bool] = False
+    scorebug: Optional[bool] = False
+    player_name: Optional[str] = Field(None, max_length=80)
+    model: Optional[str] = Field("yolov8s.pt", max_length=120)
+    spotlight: Optional[SpotlightOptionsIn] = None
 
     @field_validator("team", mode="before")
     @classmethod
     def _team_upper(cls, v):
         if isinstance(v, str):
             v = v.strip().upper()
+            return v or None
+        return v
+
+    @field_validator("player_name", mode="before")
+    @classmethod
+    def _name_strip(cls, v):
+        if isinstance(v, str):
+            v = v.strip()
             return v or None
         return v
 
@@ -374,11 +403,31 @@ class TrackCreateIn(BaseModel):
             raise ValueError("bbox needs the frame (or t) it was drawn on")
         if self.bbox is None and self.player_id is None and self.jersey_number is None:
             raise ValueError("give bbox + frame (or t), or player_id, or jersey_number")
+        # Nested spotlight overrides flat fields when present
+        if self.spotlight is not None:
+            self.spotlight_ring = self.spotlight.spotlight_ring
+            self.name_label = self.spotlight.name_label
+            self.playercam = self.spotlight.playercam
+            self.scorebug = self.spotlight.scorebug
+            if self.spotlight.player_name is not None:
+                self.player_name = self.spotlight.player_name
+            if self.spotlight.model:
+                self.model = self.spotlight.model
         return self
 
     @property
     def mode(self) -> str:
         return "bbox" if self.bbox is not None else ("player" if self.player_id is not None else "jersey")
+
+    def spotlight_dict(self) -> dict:
+        return {
+            "spotlight_ring": bool(self.spotlight_ring if self.spotlight_ring is not None else True),
+            "name_label": bool(self.name_label if self.name_label is not None else True),
+            "playercam": bool(self.playercam or False),
+            "scorebug": bool(self.scorebug or False),
+            "player_name": self.player_name,
+            "model": self.model or "yolov8s.pt",
+        }
 
 
 class TrackTargetOut(BaseModel):
@@ -413,10 +462,54 @@ class TrackOut(BaseModel):
                                                                 "coverage_pct, avg_conf, reacquisition_count, "
                                                                 "lost_segments [[first, last], ...]")
     stats: Optional[dict[str, Any]] = Field(None, description="target_stats.json (player_match_stats-shaped) or null")
+    options: Optional[dict[str, Any]] = Field(None, description="Spotlight toggles used for this track")
     warnings: list[str] = []
     created_at: UTCDateTime
     updated_at: UTCDateTime
     finished_at: Optional[UTCDateTime] = None
+
+
+class HighlightCreateIn(BaseModel):
+    """POST /api/tracks/{id}/highlights — trim a short clip from the spotlight replay."""
+    model_config = ConfigDict(extra="ignore")
+
+    start_t: float = Field(..., ge=0, description="Clip start in seconds")
+    end_t: float = Field(..., gt=0, description="Clip end in seconds")
+    title: Optional[str] = Field(None, max_length=120)
+    kind: Optional[str] = Field("manual", max_length=32)
+
+    @model_validator(mode="after")
+    def _range(self):
+        if not math.isfinite(self.start_t) or not math.isfinite(self.end_t):
+            raise ValueError("start_t and end_t must be finite")
+        if self.end_t <= self.start_t:
+            raise ValueError("end_t must be greater than start_t")
+        if self.end_t - self.start_t > 120:
+            raise ValueError("highlight clips are limited to 120 seconds")
+        if self.kind:
+            self.kind = self.kind.strip().lower() or "manual"
+        return self
+
+
+class HighlightOut(BaseModel):
+    highlight_id: int
+    track_id: int
+    video_id: int
+    title: Optional[str] = None
+    kind: str = "manual"
+    start_t: float
+    end_t: float
+    duration_s: float
+    clip_url: Optional[str] = Field(None, description="MP4 with short-lived ?token= for <video src>")
+    created_at: UTCDateTime
+
+
+class HighlightSuggestionOut(BaseModel):
+    start_t: float
+    end_t: float
+    kind: str
+    score: float
+    label: str = ""
 
 
 class DetectionOut(BaseModel):

@@ -343,10 +343,19 @@ export default function TrackPlayer() {
   };
   const retry = async () => {
     const tg = track.target;
+    const opts = track.options || {};
+    const spot = {
+      spotlight_ring: opts.spotlight_ring,
+      name_label: opts.name_label,
+      playercam: opts.playercam,
+      scorebug: opts.scorebug,
+      player_name: opts.player_name,
+      model: opts.model,
+    };
     const body =
       tg.bbox && tg.frame != null
-        ? { frame: tg.frame, bbox: tg.bbox, player_id: tg.player_id ?? undefined, jersey_number: tg.jersey_number ?? undefined, team: tg.team ?? undefined }
-        : { player_id: tg.player_id ?? undefined, jersey_number: tg.jersey_number ?? undefined, team: tg.team ?? undefined };
+        ? { frame: tg.frame, bbox: tg.bbox, player_id: tg.player_id ?? undefined, jersey_number: tg.jersey_number ?? undefined, team: tg.team ?? undefined, ...spot }
+        : { player_id: tg.player_id ?? undefined, jersey_number: tg.jersey_number ?? undefined, team: tg.team ?? undefined, ...spot };
     setRetrying(true);
     await begin(body);
     setRetrying(false);

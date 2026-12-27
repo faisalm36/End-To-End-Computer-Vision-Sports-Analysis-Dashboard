@@ -294,7 +294,39 @@ class Target:
         return cls("jersey", jersey_number=tr.jersey_number, team=tr.team)
 
 
-def build_track_player_cmd(video_path: Path, out_dir: Path, target: Target) -> list[str]:
+DEFAULT_TRACK_MODEL = "yolov8s.pt"  # lightweight single-player lock-on
+
+
+def default_spotlight_options() -> dict:
+    return {
+        "spotlight_ring": True,
+        "name_label": True,
+        "playercam": False,
+        "scorebug": False,
+        "player_name": None,
+        "model": settings.CV_MODEL or DEFAULT_TRACK_MODEL,
+    }
+
+
+def load_track_options(tr: PlayerTrack) -> dict:
+    opts = default_spotlight_options()
+    raw = getattr(tr, "options", None)
+    if raw:
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else raw
+            if isinstance(data, dict):
+                opts.update({k: data[k] for k in opts if k in data})
+        except (ValueError, TypeError):
+            pass
+    if settings.CV_MODEL and not (isinstance(raw, str) and '"model"' in raw):
+        # Global CV_MODEL wins when the track didn't pin a model explicitly
+        opts["model"] = settings.CV_MODEL
+    return opts
+
+
+def build_track_player_cmd(video_path: Path, out_dir: Path, target: Target,
+                           options: Optional[dict] = None) -> list[str]:
+    opts = {**default_spotlight_options(), **(options or {})}
     cmd = [settings.CV_PYTHON or sys.executable, "-m", "cv.track_player",
            "--video", str(video_path.resolve()), "--out", str(out_dir.resolve()), "--device", settings.CV_DEVICE]
     if target.mode == "bbox":
@@ -303,10 +335,18 @@ def build_track_player_cmd(video_path: Path, out_dir: Path, target: Target) -> l
         cmd += ["--jersey", str(int(target.jersey_number))]
         if target.team:
             cmd += ["--team", str(target.team)]
-    if settings.CV_MODEL:
-        cmd += ["--model", settings.CV_MODEL]
+    model = opts.get("model") or settings.CV_MODEL or DEFAULT_TRACK_MODEL
+    if model:
+        cmd += ["--model", str(model)]
     if settings.CV_CALIBRATION_PATH:
         cmd += ["--calibration", str(Path(settings.CV_CALIBRATION_PATH).expanduser().resolve())]
+    # Trace-style Always-on Spotlight toggles
+    cmd += ["--spotlight-ring" if opts.get("spotlight_ring", True) else "--no-spotlight-ring"]
+    cmd += ["--name-label" if opts.get("name_label", True) else "--no-name-label"]
+    cmd += ["--playercam" if opts.get("playercam") else "--no-playercam"]
+    cmd += ["--scorebug" if opts.get("scorebug") else "--no-scorebug"]
+    if opts.get("player_name"):
+        cmd += ["--player-name", str(opts["player_name"])]
     return cmd
 
 
@@ -442,6 +482,28 @@ def _ffmpeg() -> str:
     if not exe:
         raise TrackError("cv_unavailable", "ffmpeg not found on PATH (needed by the tracking stub)")
     return exe
+
+
+_drawtext: Optional[bool] = None
+
+
+def _ffmpeg_has_drawtext() -> bool:
+    """True when this ffmpeg build includes the drawtext filter (needs libfreetype).
+
+    Homebrew's default macOS ffmpeg often omits libfreetype, so stub overlays must
+    fall back to drawbox-only graphs instead of failing with 'No such filter: drawtext'.
+    """
+    global _drawtext
+    if _drawtext is None:
+        try:
+            out = subprocess.run(
+                [_ffmpeg(), "-hide_banner", "-filters"],
+                capture_output=True, text=True, timeout=30,
+            ).stdout
+            _drawtext = bool(re.search(r"\bdrawtext\b", out or ""))
+        except (OSError, subprocess.SubprocessError, TrackError):
+            _drawtext = False
+    return bool(_drawtext)
 
 
 def _extract_frame(src: Path, t: float, dest: Path) -> bool:
@@ -708,16 +770,26 @@ def process_track(track_id: int) -> None:
             out_dir.mkdir(parents=True, exist_ok=True)
             geo = geometry(video)
             target = Target.of(tr, geo)
+            options = load_track_options(tr)
             mode = track_mode("track_player")
             progress = lambda stage, pct: _progress_or_raise(track_id, stage, pct)  # noqa: E731
             if mode == "stub":
-                _stub_track(video, geo, target, out_dir, progress)
+                _stub_track(video, geo, target, out_dir, progress, options=options)
             else:
-                _run_track_real(video, target, out_dir, progress)
+                _run_track_real(video, target, out_dir, progress, options=options)
             if not set_track_progress(track_id, "rendering", 96):
                 raise JobDeleted()
             api, meta, stats = read_track_output(out_dir, geo, track_id, video.video_id, mode)
             meta["adapter_runtime_s"] = round(time.monotonic() - started, 2)
+            meta["spotlight"] = options
+            # Attach auto highlight suggestions when the CV wrote them (or derive in stub)
+            suggestions_path = out_dir / "highlight_suggestions.json"
+            if suggestions_path.is_file():
+                try:
+                    sug = json.loads(suggestions_path.read_text())
+                    meta["highlight_suggestions"] = sug.get("suggestions") if isinstance(sug, dict) else sug
+                except ValueError:
+                    pass
             (out_dir / FRAMES_API_FILE).write_text(json.dumps(api, separators=(",", ":")))
             db.expire_all()
             tr = db.get(PlayerTrack, track_id)
@@ -779,12 +851,13 @@ def fail_interrupted_tracks() -> int:
 
 
 # --------------------------------------------------------------------------- real mode
-def _run_track_real(video: MatchVideo, target: Target, out_dir: Path, progress: Callable[[str, int], None]) -> None:
+def _run_track_real(video: MatchVideo, target: Target, out_dir: Path, progress: Callable[[str, int], None],
+                    options: Optional[dict] = None) -> None:
     _require_module("track_player")
     src = video_file(video)
     if not src or not src.is_file():
         raise TrackError("source_missing", "the uploaded video file is missing on the server")
-    cmd = build_track_player_cmd(src, out_dir, target)
+    cmd = build_track_player_cmd(src, out_dir, target, options=options)
     log_path = out_dir / "track.log"
     log.info("running cv.track_player (cwd=%s): %s", _cv_root(), shlex.join(cmd))
     deadline = time.monotonic() + settings.CV_TRACK_TIMEOUT_SECONDS
@@ -1050,8 +1123,9 @@ def _gap_has_lost(frames: list[dict]) -> bool:
 
 
 def _stub_track(video: MatchVideo, geo: Geometry, target: Target, out_dir: Path,
-                progress: Callable[[str, int], None]) -> None:
+                progress: Callable[[str, int], None], options: Optional[dict] = None) -> None:
     rng = random.Random(video.video_id * 7919 + (target.frame or 0) + (target.jersey_number or 0))
+    options = options or default_spotlight_options()
     if target.mode == "bbox":
         init_frame, box = target.frame, target.bbox
     else:  # pretend the shirt was found early in the clip
@@ -1122,12 +1196,28 @@ def _stub_track(video: MatchVideo, geo: Geometry, target: Target, out_dir: Path,
              "injury_risk": rng.choices(["Low", "Medium", "High"], weights=[6, 3, 1])[0]}
     (out_dir / "target_stats.json").write_text(json.dumps(stats, indent=1))
     (out_dir / "STUB_OUTPUT_FAKE_DATA.txt").write_text("Generated by backend/tracking.py STUB, not by the CV model.\n")
+    # Synthetic highlight suggestions for the playlist UI (stub)
+    duration = geo.duration
+    suggestions = []
+    if duration >= 3:
+        mid = duration * 0.35
+        suggestions.append({"start_t": round(max(0, mid - 0.8), 3), "end_t": round(min(duration, mid + 1.2), 3),
+                            "kind": "sprint", "score": 1.4, "label": "Sprint burst"})
+        mid2 = duration * 0.7
+        suggestions.append({"start_t": round(max(0, mid2 - 0.6), 3), "end_t": round(min(duration, mid2 + 1.0), 3),
+                            "kind": "high_speed", "score": 1.1, "label": "High-speed moment"})
+    (out_dir / "highlight_suggestions.json").write_text(json.dumps({"suggestions": suggestions, "spotlight": options}))
     progress("rendering", 50)
-    _render_stub_replay(video, geo, path, gaps, pad, out_dir / "replay.mp4", progress)
+    _render_stub_replay(video, geo, path, gaps, pad, out_dir / "replay.mp4", progress,
+                        options=options, jersey=jersey, player_name=options.get("player_name"))
 
 
 def _render_stub_replay(video: MatchVideo, geo: Geometry, path: dict, gaps: list[tuple[float, float]], pad: float,
-                        dest: Path, progress: Callable[[str, int], None]) -> None:
+                        dest: Path, progress: Callable[[str, int], None],
+                        options: Optional[dict] = None, jersey: Optional[int] = None,
+                        player_name: Optional[str] = None) -> None:
+    """Stub replay: single-player spotlight-ish overlay (portable ffmpeg filters only)."""
+    options = options or default_spotlight_options()
     src = video_file(video)
     if geo.readable and src and src.is_file():
         inp = ["-i", str(src)]
@@ -1138,16 +1228,66 @@ def _render_stub_replay(video: MatchVideo, geo: Geometry, path: dict, gaps: list
     x, y = _ff_expr(path, "x"), _ff_expr(path, "y")
     lost = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in gaps) or "0"
     interp = "+".join(f"between(t,{a - pad:.3f},{a:.3f})+between(t,{b:.3f},{b + pad:.3f})" for a, b in gaps) or "0"
+    # Foot "ring": short wide box near the bottom of the player (ellipse approx, portable)
+    ring_w = max(8, int(round(path["w"] * 1.1)))
+    ring_h = max(4, int(round(path["h"] * 0.12)))
+    ring_x = f"({x})-{max(0, (ring_w - path['w']) / 2):.3f}"
+    ring_y = f"({y})+{path['h'] * 0.88:.3f}"
     bw, bh = max(4, int(round(path["w"]))), max(4, int(round(path["h"])))
 
-    def box(color: str, thick: int, label: str) -> str:  # transparent tile with an outline (alpha needs replace=1)
-        return (f"color=c=black@0.0:s={bw}x{bh}:r={geo.fps:g},format=rgba,"
-                f"drawbox=x=0:y=0:w={bw}:h={bh}:color={color}:t={thick}:replace=1[{label}]")
-    # overlay x/y are evaluated per frame with t = timestamp (drawbox can't move a box over time)
-    graph = (f"{box('lime@0.95', 4, 'bt')};{box('yellow@0.9', 3, 'bi')};"
-             f"[0:v][bt]overlay=x='{x}':y='{y}':enable='not({lost})*not({interp})':shortest=1[v1];"
-             f"[v1][bi]overlay=x='{x}':y='{y}':enable='({interp})*not({lost})':shortest=1,"
-             "pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]")
+    def box(color: str, thick: int, label: str, w: int = None, h: int = None) -> str:
+        ww, hh = w or bw, h or bh
+        return (f"color=c=black@0.0:s={ww}x{hh}:r={geo.fps:g},format=rgba,"
+                f"drawbox=x=0:y=0:w={ww}:h={hh}:color={color}:t={thick}:replace=1[{label}]")
+
+    use_ring = options.get("spotlight_ring", True)
+    graph_parts = []
+    if use_ring:
+        graph_parts.append(box("gold@0.9", 3, "ring", ring_w, ring_h))
+        graph_parts.append(
+            f"[0:v][ring]overlay=x='{ring_x}':y='{ring_y}':enable='not({lost})':shortest=1[v1]"
+        )
+        last = "v1"
+    else:
+        graph_parts.append(box("lime@0.95", 4, "bt"))
+        graph_parts.append(box("yellow@0.9", 3, "bi"))
+        graph_parts.append(
+            f"[0:v][bt]overlay=x='{x}':y='{y}':enable='not({lost})*not({interp})':shortest=1[vtmp];"
+            f"[vtmp][bi]overlay=x='{x}':y='{y}':enable='({interp})*not({lost})':shortest=1[v1]"
+        )
+        last = "v1"
+    # Optional name / scorebug text via drawtext when available; otherwise keep a
+    # portable drawbox-only graph (Homebrew macOS ffmpeg often lacks libfreetype).
+    label = (player_name or (f"#{jersey}" if jersey is not None else "Player"))
+    label = "".join(c if c.isalnum() or c in " #._-" else "_" for c in label)[:40]
+    can_drawtext = _ffmpeg_has_drawtext()
+    if options.get("name_label", True) and can_drawtext:
+        graph_parts.append(
+            f"[{last}]drawtext=text='{label}':x='{x}':y='max(12\\,({y})-22)':fontsize=14:"
+            f"fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=3:enable='not({lost})'[v2]"
+        )
+        last = "v2"
+    elif options.get("name_label", True):
+        # Approximate the floating name tag with a small opaque bar above the player.
+        tag_w, tag_h = max(48, min(160, 10 + 8 * len(label))), 18
+        graph_parts.append(f"color=c=black@0.65:s={tag_w}x{tag_h}:r={geo.fps:g},format=rgba[ntag]")
+        graph_parts.append(
+            f"[{last}][ntag]overlay=x='{x}':y='max(8\\,({y})-22)':enable='not({lost})':shortest=1[v2]"
+        )
+        last = "v2"
+    if options.get("scorebug"):
+        if can_drawtext:
+            graph_parts.append(
+                f"[{last}]drawbox=x=12:y=ih-64:w=100:h=48:color=black@0.7:t=fill,"
+                f"drawtext=text='{label}':x=18:y=ih-56:fontsize=11:fontcolor=white,"
+                f"drawtext=text='42 m':x=18:y=ih-40:fontsize=11:fontcolor=white[v3]"
+            )
+        else:
+            graph_parts.append(
+                f"[{last}]drawbox=x=12:y=ih-64:w=100:h=48:color=black@0.7:t=fill[v3]"
+            )
+        last = "v3"
+    graph = ";".join(graph_parts) + f";[{last}]pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]"
     cmd = [_ffmpeg(), "-v", "error", "-y", *inp, "-filter_complex", graph, "-map", "[out]", "-an", *keep, *_h264_args(),
            "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", str(dest)]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

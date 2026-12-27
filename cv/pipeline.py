@@ -781,7 +781,8 @@ class SoccerAnalyticsPipeline:
         video_path: str,
         output_dir: str,
         target_spec: 'TargetSpec',
-        progress_callback: callable = None
+        progress_callback: callable = None,
+        spotlight_options: dict = None,
     ) -> dict:
         """Process video for target tracking with exact backend contract.
         
@@ -790,6 +791,7 @@ class SoccerAnalyticsPipeline:
             output_dir: Output directory
             target_spec: Target specification
             progress_callback: Callback for progress (0-100%)
+            spotlight_options: Trace-style toggles (ring, name, playercam, scorebug)
         
         Returns:
             dict with 'success' (bool) and 'error_message' (str) if failed
@@ -797,10 +799,15 @@ class SoccerAnalyticsPipeline:
         import cv2
         import numpy as np
         from tqdm import tqdm
+        from cv.spotlight import SpotlightOptions, extract_jersey_histogram, suggest_highlights
         
         start_time = time.time()
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
+        spot = SpotlightOptions.from_dict(spotlight_options or {})
+        if target_spec.player_name and not spot.player_name:
+            spot.player_name = target_spec.player_name
+
         
         # Open video
         cap = cv2.VideoCapture(str(video_path))
@@ -817,6 +824,7 @@ class SoccerAnalyticsPipeline:
         
         # Run full pipeline first (detection, tracking, stitching, team/jersey)
         self.detections = []
+        jersey_hist_accum = {}  # track_id -> list of hists (lightweight re-acq)
         
         # Process all frames (0-70% progress)
         frame_idx = 0
@@ -835,7 +843,7 @@ class SoccerAnalyticsPipeline:
             
             timestamp = frame_idx / fps
             
-            # Detect and track
+            # Detect and track (imgsz 640 keeps single-player lock-on lightweight)
             persons, _ = self.detector.detect_and_track(frame, frame_idx, imgsz=640)
             
             # Team classification (early frames)
@@ -854,6 +862,12 @@ class SoccerAnalyticsPipeline:
             for person in persons:
                 track_id = person['track_id']
                 bbox = person['bbox']
+
+                # Sample jersey colour histogram every few frames for re-acquisition
+                if frame_idx % 5 == 0:
+                    hist = extract_jersey_histogram(frame, bbox)
+                    if hist is not None:
+                        jersey_hist_accum.setdefault(track_id, []).append(hist)
                 
                 pitch_coords = None
                 if self.homography:
@@ -885,6 +899,15 @@ class SoccerAnalyticsPipeline:
             frame_idx += 1
         
         cap.release()
+
+        # Median jersey histogram per track
+        jersey_hist_map = {}
+        for tid, hists in jersey_hist_accum.items():
+            if hists:
+                jersey_hist_map[tid] = np.median(np.stack(hists, axis=0), axis=0)
+                s = float(jersey_hist_map[tid].sum())
+                if s > 0:
+                    jersey_hist_map[tid] = jersey_hist_map[tid] / s
         
         if progress_callback:
             progress_callback(70)
@@ -961,7 +984,8 @@ class SoccerAnalyticsPipeline:
             player_uid_map=player_uid_map,
             team_map=team_map,
             jersey_map=jersey_numbers,
-            appearance_map=appearance_map
+            appearance_map=appearance_map,
+            jersey_hist_map=jersey_hist_map,
         )
         
         if not success:
@@ -1003,7 +1027,8 @@ class SoccerAnalyticsPipeline:
             fps,
             team_map=team_map,
             jersey_map=jersey_numbers,
-            appearance_map=appearance_map
+            appearance_map=appearance_map,
+            jersey_hist_map=jersey_hist_map,
         )
         
         if progress_callback:
@@ -1089,9 +1114,12 @@ class SoccerAnalyticsPipeline:
         if progress_callback:
             progress_callback(94)
         
-        # Render replay (94-100%)
+        # Render Trace-style spotlight replay (94-100%)
         from .replay_renderer import ReplayRenderer
         replay_path = output_dir / "replay.mp4"
+        display_name = spot.player_name
+        if not display_name and tracker.target_jersey is not None:
+            display_name = f"#{tracker.target_jersey}"
         renderer = ReplayRenderer(
             video_path=str(video_path),
             target_frames=target_frames,
@@ -1101,7 +1129,13 @@ class SoccerAnalyticsPipeline:
             max_height=None,
             show_speed=self.homography is not None,
             trail_length=15,
-            preserve_audio=True
+            preserve_audio=True,
+            spotlight_ring=spot.spotlight_ring,
+            name_label=spot.name_label,
+            playercam=spot.playercam,
+            scorebug=spot.scorebug,
+            player_name=display_name,
+            legacy_boxes=False,
         )
         
         def render_progress(pct):
@@ -1114,6 +1148,12 @@ class SoccerAnalyticsPipeline:
         
         if progress_callback:
             progress_callback(100)
+
+        # Highlight suggestions from single-player telemetry
+        suggestions = [s.to_dict() for s in suggest_highlights(target_frames, fps)]
+        (output_dir / "highlight_suggestions.json").write_text(
+            json.dumps({"suggestions": suggestions}, indent=2)
+        )
         
         # Optional: Save target_stats.json (additive)
         # Get player stats from performance analyzer if available

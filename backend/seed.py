@@ -15,9 +15,9 @@ import metrics_catalog as mc
 import tagging
 from database import Base, SessionLocal, engine
 from security import hash_password
-from models import (AthleteLog, CsvUpload, Match, MatchTag, MatchVideo, Player, PlayerHeatmap, PlayerMatchMetric,
-                    PlayerMatchRisk, PlayerMatchStat, TagKey, TagValue, Team, TrackingDetection, User,
-                    VideoPlayerOverride, PlayerTrack)
+from models import (AthleteLog, CsvUpload, Match, MatchTag, MatchVideo, Player, PlayerHeatmap, PlayerHighlight,
+                    PlayerMatchMetric, PlayerMatchRisk, PlayerMatchStat, TagKey, TagValue, Team, TrackingDetection,
+                    User, VideoPlayerOverride, PlayerTrack)
 
 DEMO_EMAIL = "faisal@example.com"
 DEMO_PASSWORD = "capstone123"  # demo only

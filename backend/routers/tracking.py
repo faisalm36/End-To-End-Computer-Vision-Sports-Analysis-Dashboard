@@ -25,12 +25,14 @@ from sqlalchemy.orm import Session
 
 from database import get_db
 from media import media_user, ranged_file_response
-from models import (MatchVideo, Player, PlayerMatchStat, PlayerTrack, Team, TrackingDetection, User,
-                    VideoPlayerOverride)
+from models import (MatchVideo, Player, PlayerHighlight, PlayerMatchStat, PlayerTrack, Team,
+                    TrackingDetection, User, VideoPlayerOverride)
 from routers.videos import _get_user_video, not_ready_response
-from schemas import DetectionsOut, TrackCreateIn, TrackFramesOut, TrackOut, TrackTargetOut
+from schemas import (DetectionsOut, HighlightCreateIn, HighlightOut, HighlightSuggestionOut,
+                     TrackCreateIn, TrackFramesOut, TrackOut, TrackTargetOut)
 from security import create_media_token, get_current_user, oauth2_optional
 from stats import has_overrides_table
+import highlights as hl
 import tracking as trk
 
 log = logging.getLogger(__name__)
@@ -129,6 +131,7 @@ def _track_out(tr: PlayerTrack) -> TrackOut:
         summary.update({"player_uid": cv_target.get("player_uid"), "track_ids": cv_target.get("track_ids"),
                         "schema_version": meta.get("schema_version"), "pipeline_version": meta.get("pipeline_version"),
                         "tracker": meta.get("tracker")})
+    options = _loads(getattr(tr, "options", None)) or meta.get("spotlight") or trk.default_spotlight_options()
     tok = create_media_token(tr.user_id, f"track:{tr.track_id}")
     return TrackOut(
         track_id=tr.track_id, video_id=tr.video_id, status=tr.status, stage=tr.stage or "queued",
@@ -143,6 +146,7 @@ def _track_out(tr: PlayerTrack) -> TrackOut:
         frames_url=f"/api/tracks/{tr.track_id}/frames?token={tok}",
         source=meta.get("adapter_source") if done and meta.get("adapter_source") in ("real", "stub") else None,
         summary=summary, stats=_loads(tr.stats) if done else None,
+        options=options if isinstance(options, dict) else None,
         warnings=[str(w) for w in meta.get("warnings") or []],
         created_at=tr.created_at, updated_at=tr.updated_at or tr.created_at, finished_at=tr.finished_at)
 
@@ -211,9 +215,20 @@ def create_track(video_id: int, background_tasks: BackgroundTasks, body: TrackCr
     if (resp := not_ready_response(v)) is not None:
         return resp
     geo = trk.geometry(v)
+    spot = body.spotlight_dict()
+    # Auto-fill player_name from roster when tracking by player_id
+    if not spot.get("player_name") and body.player_id is not None:
+        p = db.scalar(select(Player).where(Player.player_id == body.player_id))
+        if p is not None:
+            name = f"{(p.first_name or '').strip()} {(p.last_name or '').strip()}".strip()
+            if name:
+                spot["player_name"] = name
+            elif p.jersey_number is not None:
+                spot["player_name"] = f"#{p.jersey_number}"
     tr = PlayerTrack(video_id=v.video_id, user_id=user.user_id, target_mode=body.mode, status="queued",
                      stage="queued", progress=0, player_id=body.player_id, jersey_number=body.jersey_number,
-                     team=body.team, fps=geo.fps, frame_count=geo.total_frames, width=geo.width, height=geo.height)
+                     team=body.team, fps=geo.fps, frame_count=geo.total_frames, width=geo.width, height=geo.height,
+                     options=json.dumps(spot))
     frame = None
     if body.frame is not None or body.t is not None:
         frame = _frame_param(geo, body.t, body.frame)
@@ -345,4 +360,132 @@ def annotated_mp4(track_id: int, request: Request,
     p = trk.absolute(tr.annotated_path)
     if p is None or not p.is_file():
         raise HTTPException(status_code=404, detail="Annotated video missing on the server")
+    return ranged_file_response(request, p, "video/mp4")
+
+
+# ---------------------------------------------------------------- highlight clips (PlayerFocus playlist)
+def _highlight_out(h: PlayerHighlight) -> HighlightOut:
+    tok = create_media_token(h.user_id, f"highlight:{h.highlight_id}")
+    ready = bool(h.file_path and trk.absolute(h.file_path) and trk.absolute(h.file_path).is_file())
+    return HighlightOut(
+        highlight_id=h.highlight_id, track_id=h.track_id, video_id=h.video_id,
+        title=h.title, kind=h.kind or "manual", start_t=h.start_t, end_t=h.end_t,
+        duration_s=round(max(0.0, h.end_t - h.start_t), 3),
+        clip_url=f"/api/highlights/{h.highlight_id}/clip.mp4?token={tok}" if ready else None,
+        created_at=h.created_at,
+    )
+
+
+@router.get("/api/tracks/{track_id}/highlight-suggestions", response_model=list[HighlightSuggestionOut],
+            responses={404: {"description": "Track not found"}, 409: {"description": "Not done yet"}})
+def highlight_suggestions(track_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Auto-detected sprint / high-speed moments from the single player's track telemetry."""
+    tr = _get_user_track(db, user.user_id, track_id)
+    if (resp := _not_done(tr)) is not None:
+        return resp
+    out_dir = trk.absolute(tr.output_dir) or trk.job_dir(track_id)
+    frames_doc = None
+    fp = trk.absolute(tr.frames_path)
+    if fp and fp.is_file():
+        try:
+            frames_doc = json.loads(fp.read_text())
+        except ValueError:
+            frames_doc = None
+    meta = _loads(tr.meta) or {}
+    sug = meta.get("highlight_suggestions") if isinstance(meta, dict) else None
+    if not isinstance(sug, list):
+        sug = hl.load_suggestions(out_dir, frames_doc)
+    out = []
+    for s in sug:
+        if not isinstance(s, dict) or "start_t" not in s or "end_t" not in s:
+            continue
+        kind = str(s.get("kind") or "high_speed")
+        out.append(HighlightSuggestionOut(
+            start_t=float(s["start_t"]), end_t=float(s["end_t"]), kind=kind,
+            score=float(s.get("score") or 0),
+            label=str(s.get("label") or kind.replace("_", " ").title()),
+        ))
+    return out
+
+
+@router.get("/api/tracks/{track_id}/highlights", response_model=list[HighlightOut],
+            responses={404: {"description": "Track not found"}})
+def list_highlights(track_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Saved highlight playlist for this track (newest first)."""
+    tr = _get_user_track(db, user.user_id, track_id)
+    rows = db.scalars(select(PlayerHighlight).where(PlayerHighlight.track_id == tr.track_id,
+                                                    PlayerHighlight.user_id == user.user_id)
+                      .order_by(PlayerHighlight.highlight_id.desc())).all()
+    return [_highlight_out(h) for h in rows]
+
+
+@router.post("/api/tracks/{track_id}/highlights", response_model=HighlightOut, status_code=status.HTTP_201_CREATED,
+             responses={404: {"description": "Track not found"}, 409: {"description": "Not done yet"},
+                        422: {"description": "Bad time range"}})
+def create_highlight(track_id: int, body: HighlightCreateIn = Body(...),
+                     db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Trim [start_t, end_t] from the spotlight annotated MP4 into a saved playlist clip."""
+    tr = _get_user_track(db, user.user_id, track_id)
+    if (resp := _not_done(tr)) is not None:
+        return resp
+    src = trk.absolute(tr.annotated_path)
+    if src is None or not src.is_file():
+        raise HTTPException(status_code=404, detail="Annotated spotlight video missing on the server")
+    duration = (tr.frame_count or 0) / (tr.fps or 30.0) if tr.frame_count and tr.fps else None
+    if duration is not None and body.start_t >= duration + 0.5:
+        raise HTTPException(status_code=422, detail=f"start_t is past the end of the track ({duration:.1f}s)")
+    end_t = min(body.end_t, duration) if duration is not None else body.end_t
+    if end_t <= body.start_t:
+        raise HTTPException(status_code=422, detail="end_t must be greater than start_t within the clip")
+    h = PlayerHighlight(track_id=tr.track_id, video_id=tr.video_id, user_id=user.user_id,
+                        title=body.title or f"Highlight {body.start_t:.1f}–{end_t:.1f}s",
+                        kind=(body.kind or "manual")[:32], start_t=body.start_t, end_t=end_t)
+    db.add(h)
+    db.commit()
+    db.refresh(h)
+    dest = hl.highlight_dir(tr.track_id) / f"highlight_{h.highlight_id}.mp4"
+    try:
+        hl.trim_clip(src, dest, body.start_t, end_t)
+    except Exception as exc:  # noqa: BLE001
+        db.delete(h)
+        db.commit()
+        raise HTTPException(status_code=502, detail=f"Could not render highlight clip: {exc}") from exc
+    h.file_path = trk.rel(dest)
+    db.commit()
+    db.refresh(h)
+    return _highlight_out(h)
+
+
+@router.delete("/api/highlights/{highlight_id}", status_code=status.HTTP_204_NO_CONTENT,
+               responses={404: {"description": "Highlight not found"}})
+def delete_highlight(highlight_id: int, db: Session = Depends(get_db),
+                     user: User = Depends(get_current_user)) -> Response:
+    h = db.scalar(select(PlayerHighlight).where(PlayerHighlight.highlight_id == highlight_id,
+                                                PlayerHighlight.user_id == user.user_id))
+    if h is None:
+        raise HTTPException(status_code=404, detail="Highlight not found")
+    path = trk.absolute(h.file_path)
+    db.delete(h)
+    db.commit()
+    if path and path.is_file():
+        path.unlink(missing_ok=True)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.head("/api/highlights/{highlight_id}/clip.mp4", include_in_schema=False)
+@router.get("/api/highlights/{highlight_id}/clip.mp4", response_class=Response,
+            responses={200: {"content": {"video/mp4": {}}}, 206: {"description": "Partial content (Range)"},
+                       401: {"description": "No/invalid auth"}, 404: {"description": "Highlight not found"}})
+def highlight_clip_mp4(highlight_id: int, request: Request,
+                       token: Optional[str] = Query(None),
+                       bearer: Optional[str] = Depends(oauth2_optional), db: Session = Depends(get_db)):
+    """Browser-playable H.264 highlight clip (Range supported). Auth: Bearer or ?token= from clip_url."""
+    user_id = media_user(db, bearer, token, f"highlight:{highlight_id}")
+    h = db.scalar(select(PlayerHighlight).where(PlayerHighlight.highlight_id == highlight_id,
+                                                PlayerHighlight.user_id == user_id))
+    if h is None:
+        raise HTTPException(status_code=404, detail="Highlight not found")
+    p = trk.absolute(h.file_path)
+    if p is None or not p.is_file():
+        raise HTTPException(status_code=404, detail="Highlight clip missing on the server")
     return ranged_file_response(request, p, "video/mp4")

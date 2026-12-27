@@ -104,7 +104,19 @@ describe('Track a player: pick', () => {
     expect(box).toHaveAttribute('aria-pressed', 'true');
     await user.click(within(bar).getByRole('button', { name: 'Track this player' }));
     await waitFor(() => expect(where()).toBe('/videos/1/track/100'));
-    expect(api.find('POST', '/api/videos/1/tracks')[0].body).toEqual({ frame: 0, bbox: DETS.players[0].bbox, player_id: 24, jersey_number: 10, team: 'A' });
+    expect(api.find('POST', '/api/videos/1/tracks')[0].body).toEqual({
+      frame: 0,
+      bbox: DETS.players[0].bbox,
+      player_id: 24,
+      jersey_number: 10,
+      team: 'A',
+      spotlight_ring: true,
+      name_label: true,
+      playercam: false,
+      scorebug: false,
+      player_name: '#10',
+      model: 'yolov8s.pt',
+    });
   });
 
   it('picks by shirt number from the stats rows', async () => {
@@ -116,7 +128,16 @@ describe('Track a player: pick', () => {
     expect(container.querySelector('[data-confirm]')).toHaveTextContent('Selected by shirt number');
     await user.click(screen.getByRole('button', { name: 'Track this player' }));
     await waitFor(() => expect(api.find('POST', '/api/videos/1/tracks')).toHaveLength(1));
-    expect(api.find('POST', '/api/videos/1/tracks')[0].body).toEqual({ player_id: 25, jersey_number: 7 });
+    expect(api.find('POST', '/api/videos/1/tracks')[0].body).toEqual({
+      player_id: 25,
+      jersey_number: 7,
+      spotlight_ring: true,
+      name_label: true,
+      playercam: false,
+      scorebug: false,
+      player_name: 'Unknown #2',
+      model: 'yolov8s.pt',
+    });
   });
 
   it('Esc cancels the selection; referees can be hidden', async () => {
@@ -197,20 +218,26 @@ describe('Track a player: progress', () => {
   });
 });
 
+async function useLiveOverlay(user) {
+  const overlay = await screen.findByRole('radio', { name: 'Live overlay' });
+  if (overlay.getAttribute('aria-checked') !== 'true') await user.click(overlay);
+  return overlay;
+}
+
 describe('Track a player: replay', () => {
-  it('mode toggle: annotated disabled (with the reason) when the server made no annotated video', async () => {
+  it('mode toggle: spotlight export disabled (with the reason) when the server made no annotated video', async () => {
     setup({ at: '/videos/1/track/100', routes: { 'GET /api/tracks/100': { ...DONE, annotated_url: null } } });
-    const annotated = await screen.findByRole('radio', { name: 'Annotated video' });
+    const annotated = await screen.findByRole('radio', { name: 'Spotlight export' });
     expect(annotated).toBeDisabled();
     expect(screen.getByRole('radio', { name: 'Live overlay' })).toHaveAttribute('aria-checked', 'true');
-    expect(screen.getByText(/Annotated video unavailable: The server didn’t produce an annotated video/)).toBeInTheDocument();
+    expect(screen.getByText(/Spotlight export unavailable: The server didn’t produce a spotlight video/)).toBeInTheDocument();
   });
 
-  it('mode toggle: live overlay disabled when the original video isn’t served; annotated plays', async () => {
+  it('mode toggle: live overlay disabled when the original video isn’t served; spotlight plays', async () => {
     const { container } = setup({ at: '/videos/1/track/100', video: { ...VIDEO, source_url: null }, routes: { 'GET /api/tracks/100': DONE } });
     const overlay = await screen.findByRole('radio', { name: 'Live overlay' });
     expect(overlay).toBeDisabled();
-    expect(screen.getByRole('radio', { name: 'Annotated video' })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByRole('radio', { name: 'Spotlight export' })).toHaveAttribute('aria-checked', 'true');
     expect(screen.getByText(/Live overlay unavailable: The original video isn’t available/)).toBeInTheDocument();
     expect(container.querySelector('[data-media-box] video').getAttribute('src')).toContain('/api/tracks/100/annotated.mp4');
   });
@@ -218,10 +245,13 @@ describe('Track a player: replay', () => {
   it('switching modes swaps the source and keeps the frame', async () => {
     const { user, container } = setup({ at: '/videos/1/track/100', routes: { 'GET /api/tracks/100': DONE } });
     await screen.findByRole('slider', { name: /Timeline/ });
-    expect(container.querySelector('video').getAttribute('src')).toContain('/api/videos/1/source');
-    await user.click(screen.getByRole('radio', { name: 'Annotated video' }));
+    // Default is spotlight export when annotated_url exists
     expect(container.querySelector('video').getAttribute('src')).toContain('annotated.mp4');
-    expect(container.querySelector('canvas')).toHaveAttribute('data-overlay', 'off');
+    await useLiveOverlay(user);
+    expect(container.querySelector('video').getAttribute('src')).toContain('/api/videos/1/source');
+    expect(container.querySelector('canvas')).toHaveAttribute('data-overlay', 'on');
+    await user.click(screen.getByRole('radio', { name: 'Spotlight export' }));
+    expect(container.querySelector('video').getAttribute('src')).toContain('annotated.mp4');
   });
 
   it('summary stats, issues list and the timeline built from the frames', async () => {
@@ -239,6 +269,7 @@ describe('Track a player: replay', () => {
   it('keyboard: , . step frames, ←/→ 1 s, Shift 5 s, N/P issues, ? sheet; badges follow the frame', async () => {
     const { user, container } = setup({ at: '/videos/1/track/100', routes: { 'GET /api/tracks/100': DONE } });
     await screen.findByRole('slider', { name: /Timeline/ });
+    await useLiveOverlay(user);
     const readout = () => container.querySelector('[data-readout]').textContent;
     await user.keyboard('.');
     expect(readout()).toMatch(/^Frame 1 · conf/);
@@ -277,6 +308,7 @@ describe('Track a player: replay', () => {
   it('timeline is an accessible slider: arrows step, click seeks', async () => {
     const { user, container } = setup({ at: '/videos/1/track/100', routes: { 'GET /api/tracks/100': DONE } });
     const slider = await screen.findByRole('slider', { name: /Timeline/ });
+    await useLiveOverlay(user);
     slider.focus();
     await user.keyboard('{End}');
     expect(slider).toHaveAttribute('aria-valuenow', '249');
@@ -292,6 +324,7 @@ describe('Track a player: replay', () => {
   it('issue row click seeks and turns on loop', async () => {
     const { user, container } = setup({ at: '/videos/1/track/100', routes: { 'GET /api/tracks/100': DONE } });
     await screen.findByRole('slider', { name: /Timeline/ });
+    await useLiveOverlay(user);
     await user.click(within(container.querySelector('[data-issues]')).getAllByRole('button')[2]);
     expect(container.querySelector('[data-readout]').textContent).toMatch(/^Frame 200 /);
     expect(screen.getByRole('button', { name: 'Loop issue' })).toHaveAttribute('aria-pressed', 'true');
