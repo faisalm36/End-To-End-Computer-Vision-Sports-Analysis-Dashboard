@@ -18,7 +18,8 @@ def generate_scorebug_video(
     target_jersey: Optional[int] = None,
     target_track_id: Optional[int] = None,
     output_path: Optional[Path] = None,
-    metadata_path: Optional[Path] = None
+    metadata_path: Optional[Path] = None,
+    telemetry_path: Optional[Path] = None,
 ) -> tuple[Optional[Path], Optional[str]]:
     """Generate distance scorebug video for a processed match video.
     
@@ -29,6 +30,7 @@ def generate_scorebug_video(
         target_track_id: Optional track ID to track
         output_path: Optional custom output path (for atomic replace during regenerate)
         metadata_path: Optional custom metadata path (for atomic replace during regenerate)
+        telemetry_path: Optional custom telemetry JSON path (atomic replace during regenerate)
     
     Returns:
         (Path to generated scorebug video or None, error message or None)
@@ -53,8 +55,12 @@ def generate_scorebug_video(
     calibration_path = meta.get("calibration")
     
     # Output paths (use provided or default)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
     scorebug_video = output_path if output_path else (output_dir / "scorebug.mp4")
     final_metadata_path = metadata_path if metadata_path else (output_dir / "scorebug_metadata.json")
+    final_telemetry_path = telemetry_path if telemetry_path else (output_dir / "scorebug_telemetry.json")
+    match_info_path = output_dir / "match-info.json"
     
     # Build command using same approach as main pipeline
     from pipeline import repo_root
@@ -70,8 +76,13 @@ def generate_scorebug_video(
         "--video", str(src_video),
         "--out", str(scorebug_video),
         "--metadata-out", str(final_metadata_path),
+        "--telemetry-out", str(final_telemetry_path),
         "--position", "bottom-left"
     ]
+
+    # Pass match branding/clock into the burned-in export when present
+    if match_info_path.exists():
+        cmd.extend(["--match-info", str(match_info_path)])
     
     # Add calibration if available
     if calibration_path and calibration_path != "none":
